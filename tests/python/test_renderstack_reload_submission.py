@@ -164,6 +164,8 @@ def test_current_pipeline_failure_never_submits_the_retired_graph(scene, tmp_pat
             engine.exit()
 
     engine.resize_game_render_target(64, 64)
+    scene_visible = engine.renderer_frame_snapshot["scene_view_visible"]
+    play_rendering = engine.is_play_mode_rendering()
     engine.set_scene_view_visible(False)
     engine.set_game_camera_enabled(True)
     engine.set_play_mode_rendering(True)
@@ -181,8 +183,8 @@ def test_current_pipeline_failure_never_submits_the_retired_graph(scene, tmp_pat
         engine.set_post_draw_callback(None)
         engine.set_render_pipeline(None)
         engine.set_game_camera_enabled(False)
-        engine.set_play_mode_rendering(False)
-        engine.set_scene_view_visible(True)
+        engine.set_play_mode_rendering(play_rendering)
+        engine.set_scene_view_visible(scene_visible)
         stack.on_destroy()
         resources.cleanup()
         Application._unbind_engine(engine)
@@ -289,6 +291,8 @@ class FullscreenRecovery(shader.fullscreen):
             engine.exit()
 
     engine.resize_game_render_target(64, 64)
+    scene_visible = engine.renderer_frame_snapshot["scene_view_visible"]
+    play_rendering = engine.is_play_mode_rendering()
     engine.set_scene_view_visible(False)
     engine.set_game_camera_enabled(True)
     engine.set_play_mode_rendering(True)
@@ -305,8 +309,8 @@ class FullscreenRecovery(shader.fullscreen):
         engine.set_post_draw_callback(None)
         engine.set_render_pipeline(None)
         engine.set_game_camera_enabled(False)
-        engine.set_play_mode_rendering(False)
-        engine.set_scene_view_visible(True)
+        engine.set_play_mode_rendering(play_rendering)
+        engine.set_scene_view_visible(scene_visible)
         stack.on_destroy()
         source.unlink(missing_ok=True)
         AssetManager.delete_asset(str(source))

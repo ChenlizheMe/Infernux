@@ -4,7 +4,7 @@ import struct
 
 import numpy as np
 import pytest
-from tests.gpu.renderer_fixture import GameFrames
+from tests.gpu.renderer_fixture import GameFrames, run_render_frames
 
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, Vector3
@@ -122,17 +122,14 @@ def test_white_balance_fullscreen_parameter_domain(engine, scene, tmp_path, monk
                     else:
                         pipeline.change(PHASES[phase])
                         changed, ticket = execution, None
+                        frames.mark_changed()
             except BaseException as error:
                 failures.append(error)
                 engine.exit()
 
-        engine.set_post_draw_callback(after_draw)
-        engine.run()
-        if failures:
-            raise failures[0]
+        run_render_frames(engine, after_draw, failures)
         assert phase == len(PHASES)
     finally:
-        engine.set_post_draw_callback(None)
         engine.set_render_pipeline(None)
         pipeline.dispose()
         for path in assets:

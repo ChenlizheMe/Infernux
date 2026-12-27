@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from renderer_fixture import GameFrames
 from infernux import Engine
 from infernux.core.assets import AssetManager
 from infernux.lib import AssetRegistry, InxMaterial, RenderPipelineCallback, SceneManager, Vector3
@@ -103,10 +104,13 @@ def main() -> int:
                 else:
                     material.set_render_queue(queue)
 
+            game_frames = GameFrames(engine)
+
             def after_draw():
                 nonlocal frame, stage, switched_frame, ticket, first_pixels, completed
                 try:
-                    frame += 1
+                    if game_frames.advance():
+                        frame += 1
                     if frame >= 8 and stage == "initial":
                         ticket = frontend.request_render_target_readback(True)
                         stage = "capture_initial"
@@ -115,6 +119,7 @@ def main() -> int:
                         assert np.any(first_pixels[..., :3] != first_pixels[0, 0, :3]), "initial probe is invisible"
                         set_queue(2000)
                         switched_frame = frame
+                        game_frames.mark_changed()
                         stage = "hidden"
                     elif stage == "hidden" and frame >= switched_frame + 8:
                         ticket = frontend.request_render_target_readback(True)
@@ -124,6 +129,7 @@ def main() -> int:
                         assert np.all(hidden_pixels[..., :3] == hidden_pixels[0, 0, :3]), "queue edit left the probe in its old route"
                         set_queue(1000)
                         switched_frame = frame
+                        game_frames.mark_changed()
                         stage = "restored"
                     elif stage == "restored" and frame >= switched_frame + 8:
                         ticket = frontend.request_render_target_readback(True)

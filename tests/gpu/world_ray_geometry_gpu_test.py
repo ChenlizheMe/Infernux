@@ -7,6 +7,7 @@ from time import monotonic
 
 import numpy as np
 
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import SceneManager, Vector3
@@ -117,10 +118,12 @@ def main():
             moving_deadline = 0.0
             direction = 1
 
+            game_frames = GameFrames(native)
+
             def after_draw():
                 nonlocal failure, ticket, last_rgb, passed, stage, accepted_moving, moving_deadline, direction
                 try:
-                    if ticket is None and native.game_presentation_ready:
+                    if ticket is None and game_frames.advance():
                         ticket = frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
                         last_rgb = ticket.result_numpy()[32, 32, :3].copy()
@@ -129,6 +132,7 @@ def main():
                             if args.moving:
                                 moving_deadline = monotonic() + 0.5
                                 stage = "moving"
+                                game_frames.mark_changed()
                             else:
                                 passed = True
                         elif stage == "moving" and np.allclose(last_rgb, (1, 1, 0), atol=.01):
@@ -139,6 +143,7 @@ def main():
                         if monotonic() >= moving_deadline:
                             triangles[0].transform.position = Vector3(8, 0, 0)
                             stage = "settled"
+                            game_frames.mark_changed()
                         else:
                             triangles[0].transform.position = Vector3(direction, 0, 0)
                             direction = 3 - direction

@@ -7,6 +7,7 @@ import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel,SceneManager,Vector3,GraphParameterBlockUpdate
 from shared_camera_gpu_test import Monitor,Router
+from renderer_fixture import GameFrames
 
 
 SOURCE='''import infernux.shader as shader
@@ -80,9 +81,14 @@ def update(context,block,revision,values):
 
 class History(inx.renderstack.RenderPipeline):
     name='Tutorial Per View History'
-    def accept_markers(self):
-        # A view can be prepared repeatedly before its graph executes.
+    def accept_markers(self, native):
+        # A camera may execute while the monitor is still being prepared, or
+        # be prepared several times without writing its own history.
         for key,marker in self.pending.items():
+            graph = native.get_camera_render_graph(key)
+            if graph is None or not graph.execution_count or graph.execution_count == self.executions.get(key):
+                continue
+            self.executions[key] = graph.execution_count
             self.previous[key]=marker
             self.counts[key]=self.counts.get(key,0)+1
             if key in self.reset_next:
@@ -105,8 +111,6 @@ class History(inx.renderstack.RenderPipeline):
             context.apply_graph(self._standalone_desc)
         count=self.counts.get(key,0)+1
         marker=(.25 if count%2 else .5,0) if key==self.left_id else (0,.625 if count%2 else .875)
-        # Offscreen views can run while the monitor's first pipeline is pending.
-        # They keep writing the same marker until the monitor accepts a frame.
         old=self.previous.get(key,marker)
         expect_previous=key not in self.reset_next
         update(context,'marker',count,{'red':marker[0],'blue':marker[1],'old_red':old[0],'old_blue':old[1],'expected_valid':expect_previous})
@@ -123,6 +127,7 @@ def main():
         frontend=inx.Engine();native=frontend.get_native_engine();console=ConsolePanel();router=Router()
         router.shared=History();router.shared.builds=0;router.shared.counts={};router.shared.previous={};router.shared.reset_next=set();router.shared.resets={};router.shared.views={}
         router.shared.pending={}
+        router.shared.executions={}
         router.monitor=HistoryMonitor();router.monitor.builds=0;failures=[];complete=False
         proof={'scope':'Distinct per-camera previous-frame markers in one shared topology; first history read and target resize validity checked inside a GPU shader. Exact current-frame monitor consumption under reversed scheduling and target replacement.','phases':[]}
         try:
@@ -146,19 +151,19 @@ def main():
             router.monitor_id=monitor.component_id;router.monitor.targets=targets
             frontend.set_render_pipeline(router);native.set_game_camera_enabled(True)
             phases=('initialized','steady','order_reversed','left_resized_first_read','left_resized_steady','restored_first_read','restored_steady')
-            phase=0;accepted=0;changed=0;ticket=None
+            phase=0;completed=0;changed=0;ticket=None
+            frames = GameFrames(native, producers=cameras)
             deadline=monotonic()+55
             def after_draw():
-                nonlocal phase,accepted,changed,ticket,complete
+                nonlocal phase,completed,changed,ticket,complete
                 try:
                     screen=native._game_screen_status(SceneManager.instance()._current_runtime_world_id)
                     if monotonic()>deadline:raise AssertionError((phases[phase],screen))
-                    if screen['accepted_sequence']!=accepted:
-                        accepted=screen['accepted_sequence']
-                        router.shared.accept_markers()
+                    router.shared.accept_markers(native)
                     # The first post-resize pass checks zero history in the shader.
                     # Its error marker persists into the next readable steady image.
-                    completed=screen['completed_sequence']
+                    if frames.advance():
+                        completed += 1
                     if ticket is None and completed>=changed+(2 if phase in (3,5) else 8):
                         ticket=frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
@@ -182,7 +187,8 @@ def main():
                         elif phase==5:
                             assert targets[0].resize(53,29);router.shared.reset_next.add(cameras[0].component_id)
                             cameras[0].depth=1;cameras[1].depth=2;monitor.depth=-1
-                        changed=accepted
+                        changed=completed
+                        frames.mark_changed()
                         ticket=None
                 except BaseException as exc:failures.append(exc);native.exit()
             native.set_post_draw_callback(after_draw);native.set_play_mode_rendering(True);native.run()

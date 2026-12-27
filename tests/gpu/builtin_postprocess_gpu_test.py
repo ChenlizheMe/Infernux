@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 
 import numpy as np
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.asset_ref import RenderEffectRef
 from infernux.core.assets import AssetManager
@@ -251,10 +252,13 @@ class Clock(shader.fullscreen):
         ticket = builds = None
         sampled_frames = []
 
+        game_frames = GameFrames(native)
+
         def after_draw():
             nonlocal frame, changed, phase, ticket, builds, completed
             try:
-                frame += 1
+                if game_frames.advance():
+                    frame += 1
                 if ticket is None and frame >= changed + 8:
                     ticket = frontend.request_render_target_readback(True)
                 elif ticket is not None and ticket.done:
@@ -280,6 +284,7 @@ class Clock(shader.fullscreen):
                         for name, value in parameters.items():
                             effect.set_param(name, value)
                     changed, ticket = frame, None
+                    game_frames.mark_changed()
                 if frame > 100:
                     raise AssertionError("Built-in effect readback timed out")
             except BaseException as error:

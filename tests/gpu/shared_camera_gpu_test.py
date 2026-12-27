@@ -121,21 +121,16 @@ def main():
             phases=('initial','camera_a_moved','object_b_moved','order_reversed','target_a_resized','restored',
                     'camera_a_covered','camera_a_reopened','camera_a_facing_empty_space','camera_a_returned')
             frame=0;changed=0;phase=0;ticket=None;initial=None;previous=None
-            completed = GameFrames(native)
+            game_frames = GameFrames(native, producers=cameras, meshes=objects)
             def after_draw():
                 nonlocal frame,changed,phase,ticket,initial,previous,complete
                 try:
-                    if not completed.advance():
+                    if not game_frames.advance():
                         return
                     frame+=1
                     if ticket is None and frame>=changed+8:ticket=frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
                         pixels=ticket.result_numpy().copy().astype(np.float32);left=pixels[:,:80,:3];right=pixels[:,80:,:3]
-                        # The monitor can publish a clear before the two
-                        # offscreen producers finish preparing their graphs.
-                        if phase == 0 and (not left.any() or not right.any()):
-                            changed, ticket = frame, None
-                            return
                         if phases[phase] in ('camera_a_covered', 'camera_a_facing_empty_space'):
                             assert not left.any(), phases[phase]
                             np.testing.assert_array_equal(right, initial[:, 80:, :3])
@@ -146,6 +141,7 @@ def main():
                                 owners[0].transform.position = Vector3(0,0,-5)
                             phase += 1
                             changed, ticket = frame, None
+                            game_frames.mark_changed()
                             return
                         red=(left[...,0]>.9)&(left[...,1]<.02)&(left[...,2]<.02)
                         blue=(right[...,0]<.02)&(right[...,1]<.02)&(right[...,2]>.9)
@@ -185,6 +181,7 @@ def main():
                         elif phases[phase] == 'camera_a_facing_empty_space':
                             owners[0].transform.position = Vector3(100,0,-5)
                         changed=frame;ticket=None
+                        game_frames.mark_changed()
                     if frame-changed>180:raise AssertionError('Shared camera audit timed out')
                 except BaseException as exc:failures.append(exc);native.exit()
             native.set_post_draw_callback(after_draw);native.set_play_mode_rendering(True);native.run()

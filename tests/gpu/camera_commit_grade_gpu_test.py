@@ -158,6 +158,7 @@ def main():
                             obj.transform.position=Vector3(-.4,0,0)
                             if target is not None:assert target.resize(53,29);monitor.depth=-1
                         changed=frame;ticket=None
+                        game_frames.mark_changed()
                     if frame>150:raise AssertionError('Camera commit GPU audit did not complete')
                 except BaseException as exc:failures.append(exc);native.exit()
             native.set_post_draw_callback(after_draw);native.set_play_mode_rendering(True);native.run()

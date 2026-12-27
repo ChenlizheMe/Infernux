@@ -1,6 +1,7 @@
 import json
 import time
 
+from tests.gpu.renderer_fixture import run_render_frames
 from infernux.engine.runtime_screen_ui import RuntimeScreenUISubmission
 from infernux.engine.runtime_screen_ui_pipeline import RuntimeScreenUIRenderPipeline
 from infernux.lib import ConsolePanel
@@ -40,15 +41,11 @@ def test_affine_world_ui_visible_pixels_receive_clicks(engine, scene, tmp_path):
             except BaseException as error:
                 failures.append(error)
                 engine.exit()
-        engine.set_post_draw_callback(tick)
-        engine.run()
-        if failures:
-            raise failures[0]
+        run_render_frames(engine, tick, failures)
         assert len(observations) == len(case.phases)
         console = ConsolePanel()
         assert console.get_error_count() == console.get_warning_count() == 0
     finally:
-        engine.set_post_draw_callback(None)
         engine.set_render_pipeline(None)
         engine.set_game_camera_enabled(False)
         case.close()

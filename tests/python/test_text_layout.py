@@ -4,6 +4,7 @@ import pytest
 import subprocess
 import sys
 
+from tests.gpu.renderer_fixture import run_render_frames
 from infernux.lib import TextLayout
 from infernux.resources import engine_font_cjk_path, engine_font_path, engine_mono_font_path
 import numpy as np
@@ -223,7 +224,7 @@ def test_native_character_geometry_translates_rotates_hides_and_resets(engine, s
         world = SceneManager.instance()._authoring_runtime_world_id
         before = engine._game_screen_status(world)["accepted_sequence"]
         ticket = None
-        outcome = []
+        outcome, failures = [], []
         deadline = time.monotonic() + 10.0
 
         def after_draw():
@@ -240,17 +241,11 @@ def test_native_character_geometry_translates_rotates_hides_and_resets(engine, s
                     outcome.append(ticket.result_numpy())
                     engine.exit()
             except BaseException as error:
-                outcome.append(error)
+                failures.append(error)
                 engine.exit()
 
-        engine.set_post_draw_callback(after_draw)
-        try:
-            engine.run()
-        finally:
-            engine.set_post_draw_callback(None)
+        run_render_frames(engine, after_draw, failures)
         pixels, = outcome
-        if isinstance(pixels, BaseException):
-            raise pixels
         return np.max(pixels[:, :, :3], axis=2) > 0.2 if mask else pixels.astype(np.float32)
 
     previous_samples = engine.get_msaa_samples()

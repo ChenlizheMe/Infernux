@@ -286,7 +286,12 @@ def test_camera_scene_identity_decodes_without_allocating_then_renders(imported_
 def test_camera_missing_target_does_not_become_screen_camera(scene, engine):
     from infernux.renderstack import DefaultForwardPipeline
 
-    world = SceneManager.instance()._authoring_runtime_world_id
+    manager = SceneManager.instance()
+    world = manager._authoring_runtime_world_id
+    # The shared host keeps other Scenes loaded additively. Only the two
+    # cameras owned by this test should contribute to the cold routing check.
+    other_roots = [obj for i in range(manager.scene_count)
+                   for obj in manager.get_scene_at(i).get_root_objects() if obj.active_self]
     engine.resize_game_render_target(320, 180)
     camera = scene.create_game_object("MissingTargetCamera").add_component("Camera")
     camera.render_to_texture = True
@@ -305,18 +310,27 @@ def test_camera_missing_target_does_not_become_screen_camera(scene, engine):
             engine.request_full_speed_frame()
             engine.tick(1 / 60)
             status = engine._game_screen_status(world)
+            assert monotonic() < deadline, status
             if predicate(status):
                 return status
-            assert monotonic() < deadline, status
 
     try:
+        for obj in other_roots:
+            obj.active = False
         status = wait_for(lambda status: status["no_camera"])
         assert status["allocated_slots"] == 0
         assert status["completed_sequence"] == 0
         assert engine.get_game_texture_id() == 0
         screen = scene.create_game_object("ScreenCamera").add_component("Camera")
         scene.main_camera = screen
-        wait_for(lambda status: status["completed_sequence"] > 0)
+        status = wait_for(lambda status: status["completed_sequence"] > 0)
+        assert not status["no_camera"]
+        graph = engine.get_camera_render_graph(screen.component_id)
+        assert graph is not None and graph.execution_count > 0
+        sample = engine._acquire_game_screen(world)
+        assert sample is not None and sample.sequence == status["completed_sequence"]
+        assert (sample.width, sample.height) == (320, 180)
+        del sample
         assert engine.get_game_texture_id() != 0
         screen.enabled = False
         status = wait_for(lambda status: status["no_camera"])
@@ -325,6 +339,9 @@ def test_camera_missing_target_does_not_become_screen_camera(scene, engine):
     finally:
         engine.set_render_pipeline(None)
         engine.set_game_camera_enabled(False)
+        pipeline.dispose()
+        for obj in other_roots:
+            obj.active = True
 
 
 def test_camera_delete_and_restore_preserve_guid_and_reconnect(imported_target, scene, engine):

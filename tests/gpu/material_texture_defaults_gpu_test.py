@@ -7,24 +7,19 @@ import tempfile
 import numpy as np
 from PIL import Image
 
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, SceneManager, Vector3
 
 
-SHADER = '''#version 450
-ShaderInfo {
-    Name "Declared Texture Default Probe"
-    ShadingModel Unlit
-    Queue 2000
-    Properties { Texture2D independentName = DEFAULT }
-}
-void surface(out SurfaceData s) {
-    s = InitSurfaceData();
-    vec4 texel = sampleAlbedoAlpha(independentName);
-    s.albedo = texel.rgb;
-    s.alpha = texel.a;
-}
+SHADER = '''import infernux.shader as shader
+
+class DefaultProbe(shader.frag):
+    independentName = shader.material.texture_2d(default="DEFAULT")
+
+    def main(self, ctx: shader.mesh_input) -> shader.vec4:
+        return shader.sample(self.independentName, ctx.uv0)
 '''
 
 
@@ -34,7 +29,7 @@ class DefaultProbePipeline(inx.renderstack.RenderPipeline):
     def define_topology(self, graph):
         graph.set_msaa_samples(1)
         color = graph.create_texture("color", camera_target=True)
-        depth = graph.create_texture("depth", format=inx.rendergraph.Format.D32_SFLOAT, samples=1)
+        depth = graph.create_texture("depth", format=inx.rendergraph.Format.D32_SFLOAT, camera_target=True)
         graph.add_pass("DefaultBindings").write_color(color).write_depth(depth).set_clear(
             color=(0, 0, 0, 0), depth=0.0,
         ).draw_renderers(queue_range=(0, 2500))
@@ -69,7 +64,7 @@ def main():
         project = Path(folder)
         for directory in ("Assets", "Packages", "ProjectSettings"):
             (project / directory).mkdir()
-        shader = project / "Assets/DefaultProbe.frag"
+        shader = project / "Assets/DefaultProbe.frag.py"
         shader.write_text(SHADER.replace("DEFAULT", "white"), encoding="utf-8")
         texture = project / "Assets/AssignedRed.png"
         Image.new("RGBA", (8, 8), (255, 0, 0, 255)).save(texture)
@@ -99,8 +94,7 @@ def main():
             camera.transform.position = Vector3(0, 0, -5)
             camera.add_component(inx.Camera)
             cube = scene.create_primitive(inx.PrimitiveType.Cube)
-            material = inx.Material.create_unlit("Default Texture Probe")
-            material.frag_shader_name = "Declared Texture Default Probe"
+            material = inx.Material.from_shader(str(shader), "Default Texture Probe")
             renderer = cube.get_component(inx.MeshRenderer)
             renderer.set_material(0, material)
             frontend.set_render_pipeline(pipeline)
@@ -109,10 +103,13 @@ def main():
             phase = frame = changed = 0
             ticket = initial = None
 
+            game_frames = GameFrames(native)
+
             def after_draw():
                 nonlocal phase, frame, changed, ticket, initial, complete
                 try:
-                    frame += 1
+                    if game_frames.advance():
+                        frame += 1
                     if ticket is None and frame >= changed + 8:
                         ticket = frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
@@ -155,6 +152,7 @@ def main():
                             else:
                                 renderer.set_parameter("independentName", override)
                         changed, ticket = frame, None
+                        game_frames.mark_changed()
                     if frame > 400:
                         raise AssertionError("Declared texture default GPU test did not finish")
                 except BaseException as error:

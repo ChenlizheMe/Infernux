@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from renderer_fixture import GameFrames, SceneFrames
 import infernux as inx
 from infernux import Engine
 from infernux.core.assets import AssetManager
@@ -131,10 +132,13 @@ def main():
             frame, changed = 0, 0
             stage, ticket, baseline = "baseline", None, None
 
+            rendered = GameFrames(engine) if args.check == "game-alpha" else SceneFrames(engine)
+
             def after_draw():
                 nonlocal frame, changed, stage, ticket, baseline, completed
                 try:
-                    frame += 1
+                    if rendered.advance():
+                        frame += 1
                     if stage in ("baseline", "selected") and frame >= changed + 8:
                         ticket = frontend.request_render_target_readback(args.check == "game-alpha")
                         stage += "_readback"

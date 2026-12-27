@@ -146,6 +146,7 @@ def main():
                         assert database.get_guid_from_path(str(texture_path)) == imported.guid
                         pipeline.texture = AssetRegistry.instance().load_texture_by_guid(imported.guid)
                         ticket, changed = None, frame
+                        game_frames.mark_changed()
                     if frame > 120:
                         raise AssertionError('Texture swatch readback timed out')
                 except BaseException as error:

@@ -91,6 +91,7 @@ def test_camera_churn_releases_particle_view_bindings(engine, scene, tmp_path, m
     initial_batch = retained_view = bindings_per_view = None
     # 16 destroy/recreate cycles, with a live independent camera throughout.
     phase_count = 33
+    scene_visible = engine.renderer_frame_snapshot["scene_view_visible"]
     try:
         engine.resize_game_render_target(128, 64)
         engine.set_game_camera_enabled(True)
@@ -104,6 +105,7 @@ def test_camera_churn_releases_particle_view_bindings(engine, scene, tmp_path, m
         wait_for_particle_residency(authoring_project, component)
         component.set_parameter('drift', 0.0)
         assert component.play(), component.last_compile_error or component.runtime_diagnostics()
+        frames.mark_changed(producers=[retained, transient])
 
         @particle_callback(authoring_project)
         def after_draw():
@@ -125,11 +127,6 @@ def test_camera_churn_releases_particle_view_bindings(engine, scene, tmp_path, m
                     half = pixels.shape[1] // 2
                     counts = [int(np.count_nonzero(pixels[:, side * half:(side + 1) * half, 0] > .9))
                               for side in (0, 1)]
-                    # A cold monitor can complete before its particle producer.
-                    # Establish the initial view pair before starting the 16 cycles.
-                    if not results and counts == [0, 0]:
-                        changed, ticket = frame, None
-                        return
                     runtime = component.runtime_diagnostics()
                     output = diagnostic['outputs'][0]
                     results.append(dict(phase=len(results), present=transient is not None, pixels=counts,
@@ -162,6 +159,7 @@ def test_camera_churn_releases_particle_view_bindings(engine, scene, tmp_path, m
                         transient_owner, transient = camera(1)
                         assert transient.component_id not in seen_cameras
                         seen_cameras.add(transient.component_id)
+                    frames.mark_changed(producers=[retained] if transient is None else [retained, transient])
                     changed, ticket = frame, None
             except BaseException as error:
                 failures.append(error)
@@ -173,6 +171,7 @@ def test_camera_churn_releases_particle_view_bindings(engine, scene, tmp_path, m
         assert len(results) == phase_count and len(seen_cameras) == 17
     finally:
         engine.set_post_draw_callback(None)
+        engine.set_scene_view_visible(scene_visible)
         component._remove_native_batch()
         retained.render_to_texture = False
         retained.target_texture = None

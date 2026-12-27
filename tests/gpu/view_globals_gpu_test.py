@@ -5,7 +5,7 @@ import tempfile
 
 import infernux as inx
 import numpy as np
-from renderer_fixture import GameFrames
+from renderer_fixture import GameFrames, SceneFrames
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, SceneManager, Vector3
 from infernux.rendergraph import Format
@@ -156,30 +156,23 @@ def main():
             tickets = None
             initial_images = None
 
-            def probe_geometry_published():
-                try:
-                    native.get_object_mesh_index_gpu_info(surface.id)
-                except IndexError:
-                    return False
-                return True
-
-            game_frames = GameFrames(native)
+            game_frames = GameFrames(native, producers=cameras, meshes=[surface])
+            scene_frames = SceneFrames(native)
+            scene_count = 0
 
             def after_draw():
-                nonlocal phase, frame, changed, tickets, complete, initial_images
+                nonlocal phase, frame, changed, tickets, complete, initial_images, scene_count
                 try:
-                    if not game_frames.advance():
-                        return
-                    frame += 1
-                    if tickets is None and frame >= changed + 8 and (phase != 0 or probe_geometry_published()):
+                    if scene_frames.advance():
+                        scene_count += 1
+                    if game_frames.advance():
+                        frame += 1
+                    if tickets is None and frame >= changed + 8 and scene_count >= 8:
                         tickets = [engine.request_render_target_readback(False), engine.request_render_target_readback(True)]
                     elif tickets is not None and all(ticket.done for ticket in tickets):
                         images = [ticket.result_numpy().copy()[..., :3].astype(float) for ticket in tickets]
-                        if phase == 0 and (not images[0].any() or not images[1][:, :80].any()
-                                           or not images[1][:, 80:].any()):
-                            changed, tickets = frame, None
-                            return
                         if phase == 0:
+                            assert images[0].any() and images[1][:, :80].any() and images[1][:, 80:].any()
                             initial_images = images
                         elif phase in (4, 5, 6):
                             np.testing.assert_array_equal(images[0], initial_images[0])
@@ -230,6 +223,8 @@ def main():
                         elif phase == 6:
                             monitor.dithering = False
                         changed, tickets = frame, None
+                        scene_count = 0
+                        game_frames.mark_changed()
                     if frame - changed > 180:
                         raise AssertionError('View globals audit timed out')
                 except BaseException as error:

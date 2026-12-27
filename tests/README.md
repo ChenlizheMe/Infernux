@@ -137,6 +137,24 @@ process startup and shutdown. This only affects Vulkan correctness tests.
 Hardware runs use the original limits by default. Both paths require the same
 rendered work, pixel checks and resource retirement.
 
+For asynchronous rendering tests, use `SceneFrames` or `GameFrames` from
+`tests/gpu/renderer_fixture.py`. A host callback can run without executing
+a view, or present the same completed image several times. Call
+`GameFrames.mark_changed()` after changing the inputs under test. It excludes
+work accepted before the change, including frames still in flight. Declare
+offscreen camera producers and meshes when the readback depends on their
+writes or uploads. For rejected publications, check the rejection and the
+last valid output explicitly. Keep a wall-clock deadline for stalled work.
+
+Advance per-camera history on that camera's graph executions. When comparing
+temporal images, match input history age even if a monitor reads the previous
+write. Shared Python hosts use `run_render_frames` to detach post-draw callbacks
+on exit. The native `infernux.camera_culling_isolation` test also exercises
+recycling a frame that previously owned older material values and temporarily
+borrowed another frame's geometry. The neutral host regression in
+`infernux.rhi_render_host` cycles through the graphics slots and checks the
+accepted ticket, completion receipt and lifetime of the submitted resources.
+
 `infernux.gpu_upload` services previews on every owner callback but counts
 only Scene graph executions toward its 240-frame bound. It checks the bound
 texture's resident GPU version before switching the material and waits for
@@ -145,13 +163,16 @@ deadline catches a renderer that never executes the graph.
 
 `infernux.scene_residency_soak` checks 50 unload cycles after warming the
 change journal. Each cycle waits for the Scene render graph to execute after
-activation and before Play. The fixture has no Game camera and owner callbacks
+activation and before Play, with actual draws and the mesh and texture queues
+drained. The fixture has no Game camera and owner callbacks
 can run even when the GPU cannot record a frame. Stop must unpublish the Play
 Worlds immediately. The fixture waits for their deferred disposal before
 unloading the authoring scene, collects cyclic proxies once per unload, then
 checks `gpu_residency_snapshot["empty_world_drain_pending"]` and outstanding
-material descriptors before sampling memory. Each drain has a five-second
-limit. CTest allows 90 seconds on hardware or 210 seconds on software Vulkan.
+material descriptors before sampling memory. A drain must still be pending
+while any descriptors retire. Empty-world cleanup releases completed Vulkan
+command pool storage, including the old high-water allocations in inactive
+slices. Each drain has a five-second limit. CTest allows 90 seconds on hardware or 210 seconds on software Vulkan.
 
 `infernux.render_graph_compute_indirect` attempts a second particle submission
 before recording the first burst after reset. The scheduler must preserve the

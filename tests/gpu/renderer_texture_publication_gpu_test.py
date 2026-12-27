@@ -7,6 +7,7 @@ import tempfile
 import numpy as np
 from PIL import Image
 
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, SceneManager, Vector3
@@ -24,7 +25,7 @@ def main():
         project = Path(folder)
         for name in ('Assets', 'Packages', 'ProjectSettings'):
             (project / name).mkdir()
-        shader = project / 'Assets/RendererTexture.frag'
+        shader = project / 'Assets/RendererTexture.frag.py'
         shader.write_text(SHADER.replace('DEFAULT', 'white'), encoding='utf-8')
         texture_paths = [project / 'Assets/ColdRed.png', project / 'Assets/ColdBlue.png']
         for path, color in zip(texture_paths, [(255, 0, 0, 255), (0, 0, 255, 255)]):
@@ -55,8 +56,7 @@ def main():
             camera = scene.create_game_object('Texture Publication Camera')
             camera.transform.position = Vector3(0, 0, -5)
             camera.add_component(inx.Camera)
-            material = inx.Material.create_unlit('Unchanged Shared Material')
-            material.frag_shader_name = 'Declared Texture Default Probe'
+            material = inx.Material.from_shader(str(shader), 'Unchanged Shared Material')
             renderers = []
             for x in (-1, 1):
                 cube = scene.create_primitive(inx.PrimitiveType.Cube)
@@ -78,17 +78,23 @@ def main():
             material_version = material_document = None
             ticket = initial = None
 
+            game_frames = GameFrames(native)
+
             def after_draw():
                 nonlocal phase, frame, changed, ticket, initial, complete
                 nonlocal uploads_before, material_version, material_document
                 try:
-                    frame += 1
+                    if game_frames.advance():
+                        frame += 1
                     AssetManager.flush_pending_gpu_texture_reloads()
                     pending = native.pending_texture_cpu_load_count + native.pending_texture_gpu_upload_count
                     proof['peak_pending'] = max(proof['peak_pending'], pending)
-                    ready = uploads_before is None or (
-                        native.completed_texture_gpu_upload_count >= uploads_before + phases[phase][2] and pending == 0)
-                    if ticket is None and frame >= changed + 12 and ready:
+                    ready = pending == 0 and (uploads_before is None or
+                        native.completed_texture_gpu_upload_count >= uploads_before + phases[phase][2])
+                    if not ready:
+                        changed = frame
+                        game_frames.mark_changed()
+                    elif ticket is None and frame >= changed + 12:
                         ticket = frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
                         pixels = ticket.result_numpy().copy().astype(np.float32)
@@ -133,6 +139,7 @@ def main():
                             return
                         phase += 1
                         changed, ticket = frame, None
+                        game_frames.mark_changed()
                     if frame > 1000:
                         raise AssertionError(f'Texture publication did not finish: phase={phase}, '
                                              f'pending={pending}, uploads={native.completed_texture_gpu_upload_count}')

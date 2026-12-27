@@ -7,6 +7,7 @@ from time import monotonic
 
 import numpy as np
 
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import PrimitiveType, SceneManager, Vector3
@@ -189,13 +190,15 @@ def main():
             pose_readback_bytes = None
             failure = None
 
+            game_frames = GameFrames(native)
+
             def after_draw():
                 nonlocal receipt, stage, poses, pose_renderer, deadline, failure, identities, pose_readback_bytes
                 try:
                     if monotonic() >= deadline:
                         raise AssertionError(f"Timed out waiting for {stage} publication in the ray graph")
                     if receipt is None:
-                        if native.game_presentation_ready:
+                        if game_frames.advance():
                             receipt = frontend.request_render_target_readback(True)
                         return
                     if not receipt.done:
@@ -209,6 +212,7 @@ def main():
                             vertices[:, 0] += 8
                             buffer.set_data(vertices)
                             stage = "second vertex"
+                            game_frames.mark_changed()
                             return
                         if stage != "second vertex" or not np.allclose(probes, (0, 0, 1), atol=.01):
                             raise AssertionError(f"Incomplete deformed BLAS or TLAS: {probes}")
@@ -235,6 +239,7 @@ def main():
                         pose_readback_bytes = inx.compute.statistics().readback_bytes
                         frontend.set_render_pipeline(RayPoseGraph())
                         stage = "first pose"
+                        game_frames.mark_changed()
                         deadline = monotonic() + 30
                         return
 
@@ -248,6 +253,7 @@ def main():
                             assert identities[0] != identities[1], "Static and device surfaces lost distinct identities"
                             poses.publish(*device_pose_inputs(-6, resources, first_model=3))
                             stage = "second pose"
+                            game_frames.mark_changed()
                         elif stage == "third pose":
                             np.testing.assert_array_equal(probes[:2, 0], identities)
                             stage = "complete"
@@ -258,6 +264,7 @@ def main():
                         if stage == "second pose":
                             poses.publish(*device_pose_inputs(6, resources, first_model=2))
                             stage = "third pose"
+                            game_frames.mark_changed()
                         return
                     if stage == "first pose" and np.allclose(probes, (0, 0, 1), atol=.01):
                         return  # A readback can still belong to the preceding graph.

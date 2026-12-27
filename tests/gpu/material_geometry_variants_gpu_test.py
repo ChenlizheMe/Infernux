@@ -233,6 +233,7 @@ def main():
                                 obj.transform.position=Vector3(x,0,0)
                             material.set_float('shift_x',.4)
                         changed,ticket=frames,None
+                        game_frames.mark_changed()
                     if phase==4:
                         for index,obj in enumerate(objects):
                             position=obj.transform.position

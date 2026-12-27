@@ -16,7 +16,9 @@ from infernux.runtime_services import install_runtime_service, remove_runtime_se
 from tests.gpu.shared_camera_gpu_test import MONITOR, Monitor, Router
 from tests.python.test_particle_motion_pass import MOTION_DISPLAY, motion_source
 from tests.python.test_play_enter_recovery import authoring_project
-from tests.python.particle_gpu_fixture import playing_particle_world, particle_callback, run_particle_frames
+from tests.python.particle_gpu_fixture import (
+    playing_particle_world, particle_callback, run_particle_frames, wait_for_particle_residency,
+)
 from tests.gpu.renderer_fixture import GameFrames
 from contextlib import ExitStack
 
@@ -144,8 +146,6 @@ def test_particle_camera_masks_and_owner_layer_change_without_restart(
     initial_batch = initial_views = None
     view_tickets = []
     simulation_tickets = []
-    # GameFrames bounds the wait by wall time. The monitor can complete many
-    # frames while a camera's first particle pipeline is still compiling.
     game_frames = GameFrames(engine)
     runtime = ExitStack()
     component.play_on_awake = False
@@ -158,6 +158,7 @@ def test_particle_camera_masks_and_owner_layer_change_without_restart(
         for camera_owner in owners:
             camera_owner.transform.position = Vector3(1000 if phases[index][0] == 'outside_frustum' else 0, 0, -5)
 
+    scene_visible = engine.renderer_frame_snapshot["scene_view_visible"]
     try:
         engine.resize_game_render_target(128, 64)
         engine.set_game_camera_enabled(True)
@@ -169,8 +170,11 @@ def test_particle_camera_masks_and_owner_layer_change_without_restart(
         component = owner.get_component(ParticleSystem)
         assert component.game_object.scene.world_id == runtime_scene.world_id
         apply_phase(0)
+        wait_for_particle_residency(authoring_project, component)
+        game_frames.mark_changed(producers=cameras)
         run_particle_frames(authoring_project, game_frames.advance)
         assert component.play(), component.last_compile_error or component.runtime_diagnostics()
+        game_frames.mark_changed()
         ticks = 0
 
         @particle_callback(authoring_project)
@@ -205,11 +209,6 @@ def test_particle_camera_masks_and_owner_layer_change_without_restart(
                     half = pixels.shape[1] // 2
                     counts = [int(np.count_nonzero(pixels[:, side * half:(side + 1) * half, 0] > .9))
                               for side in (0, 1)]
-                    # A completed monitor frame can precede the first Forward+
-                    # particle pipeline. Establish visibility before testing mask changes.
-                    if not results and counts == [0, 0]:
-                        frame, ticket = 0, None
-                        return
                     phase = phases[len(results)]
                     diagnostics = component.runtime_diagnostics()
                     results.append(dict(phase=phase[0], pixels=counts, batch=diagnostics['batch_id'],
@@ -246,6 +245,7 @@ def test_particle_camera_masks_and_owner_layer_change_without_restart(
                     if len(results) == len(phases):
                         return
                     apply_phase(len(results))
+                    game_frames.mark_changed()
                     changed, ticket = frame, None
             except BaseException as error:
                 failures.append(error)
@@ -258,6 +258,7 @@ def test_particle_camera_masks_and_owner_layer_change_without_restart(
         assert len(results) == len(phases)
     finally:
         engine.set_post_draw_callback(None)
+        engine.set_scene_view_visible(scene_visible)
         component._remove_native_batch()
         for camera in cameras:
             camera.render_to_texture = False

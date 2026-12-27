@@ -4,6 +4,7 @@ import time
 
 import pytest
 
+from tests.gpu.renderer_fixture import run_render_frames
 from infernux.lib import ConsolePanel, SceneManager
 from tests.gpu.projection_shadow_case import ProjectionShadowCase
 
@@ -49,15 +50,11 @@ def test_effective_projection_shadow_pixels(engine, scene, tmp_path, path, kind)
             except BaseException as error:
                 failures.append(error)
                 engine.exit()
-        engine.set_post_draw_callback(tick)
-        engine.run()
-        if failures:
-            raise failures[0]
+        run_render_frames(engine, tick, failures)
         assert len(observations) == len(case.phases)
         console = ConsolePanel()
         assert console.get_error_count() == console.get_warning_count() == 0
     finally:
-        engine.set_post_draw_callback(None)
         engine.set_render_pipeline(None)
         engine.set_game_camera_enabled(False)
         case.close()
@@ -146,10 +143,7 @@ def test_shadow_receiver_crossing_camera_plane_is_independent_of_tessellation(en
             engine.exit()
 
     try:
-        engine.set_post_draw_callback(tick)
-        engine.run()
-        if failures:
-            raise failures[0]
+        run_render_frames(engine, tick, failures)
         assert len(images) == 4
         shadow = np.max(np.abs(images[1][..., :3] - images[3][..., :3]), axis=-1) > .03
         assert shadow.sum() > 100, 'Fixture must contain a visible shadow'
@@ -160,7 +154,6 @@ def test_shadow_receiver_crossing_camera_plane_is_independent_of_tessellation(en
             assert float(difference[shadow].mean()) < .005, float(difference[shadow].mean())
         assert ConsolePanel().get_error_count() == 0
     finally:
-        engine.set_post_draw_callback(None)
         engine.set_render_pipeline(None)
         engine.set_game_camera_enabled(False)
         case.close()

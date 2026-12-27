@@ -170,6 +170,7 @@ def main():
                         else:
                             blocker_renderer.enabled = False
                         ticket,changed = None,frame
+                        game_frames.mark_changed()
                     if frame > 210:
                         raise AssertionError('Transparent audit timeout')
                 except BaseException as exc:

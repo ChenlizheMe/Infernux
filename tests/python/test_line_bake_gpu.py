@@ -3,6 +3,7 @@ import time
 
 import pytest
 
+from tests.gpu.renderer_fixture import run_render_frames
 from infernux.lib import ConsolePanel, SceneManager
 from tests.gpu.line_bake_case import LineBakeCase
 
@@ -45,15 +46,11 @@ def test_baked_line_matches_realtime_ribbon_pixels(engine,scene,tmp_path,scenari
             except BaseException as error:
                 failures.append(error)
                 engine.exit()
-        engine.set_post_draw_callback(tick)
-        engine.run()
-        if failures:
-            raise failures[0]
+        run_render_frames(engine, tick, failures)
         assert observations and observations[-1]["done"], observations
         console=ConsolePanel()
         assert console.get_error_count()==console.get_warning_count()==0,console._get_visible_log_snapshot(100)
     finally:
-        engine.set_post_draw_callback(None)
         engine.set_render_pipeline(None)
         engine.set_game_camera_enabled(False)
         case.close()

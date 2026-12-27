@@ -5,6 +5,7 @@ from time import monotonic
 import pytest
 from PIL import Image
 
+from tests.gpu.renderer_fixture import run_render_frames
 from infernux.core.assets import AssetManager
 from infernux.lib import (
     CameraClearFlags, ConsolePanel, InxMaterial, LightType, PrimitiveType, SceneManager, Vector2, Vector3,
@@ -49,20 +50,6 @@ def test_skybox_rejects_existing_asset_of_wrong_type(engine, scene, tmp_path):
 def test_skybox_is_preloaded_before_scene_commit(engine, scene, skybox_asset, snapshot):
     _, guid, database = skybox_asset
     publish_skybox(scene, guid, database, engine, snapshot)
-
-
-def _run_skybox_frames(engine, after_draw, failures):
-    engine.set_post_draw_callback(after_draw)
-    try:
-        engine.run()
-    finally:
-        engine.set_post_draw_callback(None)
-    if failures:
-        raise failures[0]
-    # Resume the shared host while this test still owns the pipeline. Otherwise
-    # the next test's host fixture performs its resume tick without a pipeline.
-    if engine.exit_requested:
-        engine.tick(0.0)
 
 
 @pytest.mark.parametrize(
@@ -248,7 +235,7 @@ def _check_published_skybox(engine, scene, skybox_asset, snapshot, pipeline_name
                 failures.append(error)
                 engine.exit()
 
-        _run_skybox_frames(engine, after_draw, failures)
+        run_render_frames(engine, after_draw, failures)
         assert len(results) == (5 if check_deferred_occlusion else 3)
     finally:
         engine.set_game_camera_enabled(previous_camera_enabled)
@@ -354,7 +341,7 @@ def test_panoramic_skybox_lights_a_diffuse_receiver(engine, scene, skybox_asset)
                 errors.append(error)
                 engine.exit()
 
-        _run_skybox_frames(engine, after_draw, errors)
+        run_render_frames(engine, after_draw, errors)
         assert len(samples) == 3
         noon_sky, noon_lit = samples[0]
         edited_sky, _ = samples[1]

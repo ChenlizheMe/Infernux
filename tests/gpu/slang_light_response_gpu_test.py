@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 
 import numpy as np
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.lib import ConsolePanel, LightShadows, LightType, SceneManager, Vector3
 
@@ -107,10 +108,13 @@ def main():
             phase = frame = changed = 0
             ticket = None
 
+            game_frames = GameFrames(native)
+
             def after_draw():
                 nonlocal phase, frame, changed, ticket, complete
                 try:
-                    frame += 1
+                    if game_frames.advance():
+                        frame += 1
                     if ticket is None and frame >= changed + 8:
                         ticket = frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
@@ -141,6 +145,7 @@ def main():
                             model.write_text(MODEL.replace('return light.color', 'return 0.5 * light.color'), encoding='utf8')
                             assert inx.Shader.reload(str(model))
                         changed, ticket = frame, None
+                        game_frames.mark_changed()
                     if frame > 350:
                         raise AssertionError('Shared response GPU timeout')
                 except BaseException as error:

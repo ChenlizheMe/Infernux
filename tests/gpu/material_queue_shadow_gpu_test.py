@@ -5,31 +5,21 @@ from pathlib import Path
 import tempfile
 
 import numpy as np
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, SceneManager, Vector3, LightShadows
+from infernux.renderstack.default_forward_pipeline import DefaultForwardPipeline
+from infernux.renderstack.forward_parameters import MSAASamples
 
-RECEIVER = '''#version 450
-ShaderInfo { Name "Queue Test Receiver" ShadingModel PBR Cull Off }
-void surface(out SurfaceData s) {
-    s=InitSurfaceData(); s.albedo=vec3(0.5); s.smoothness=0.0;
-}
+RECEIVER = '''import infernux.shader as shader
+
+class QueueReceiver(shader.surface):
+    cull_mode = "none"
+
+    def surface(self, ctx: shader.SurfaceContext) -> shader.SurfaceData:
+        return shader.SurfaceData(albedo=shader.vec3(0.5), smoothness=0.0)
 '''
-
-
-class QueueTestPipeline(inx.renderstack.RenderPipeline):
-    name = "Material Queue GPU Test"
-
-    def define(self, pipeline):
-        pipeline.frame(hdr=True, msaa=1)
-        pipeline.shadows(resolution=1024)
-        pipeline.lighting(clustered=False)
-        with pipeline.opaque() as opaque:
-            opaque.otherwise().forward()
-        pipeline.sky()
-        with pipeline.transparent() as transparent:
-            transparent.otherwise().forward()
-        pipeline.screen_ui()
 
 
 def main():
@@ -42,12 +32,14 @@ def main():
         project = Path(folder)
         for directory in ("Assets", "Packages", "ProjectSettings"):
             (project / directory).mkdir()
-        shader = project / "Assets/Receiver.frag"
+        shader = project / "Assets/Receiver.frag.py"
         shader.write_text(RECEIVER, encoding="ascii")
         frontend = inx.Engine()
         native = frontend.get_native_engine()
         console = ConsolePanel()
-        pipeline = QueueTestPipeline()
+        pipeline = DefaultForwardPipeline()
+        pipeline.msaa_samples = MSAASamples.OFF
+        pipeline.shadow_resolution = 1024
         failures = []
         try:
             frontend.init_renderer(240, 180, str(project))
@@ -73,8 +65,7 @@ def main():
             )
             receiver = scene.create_game_object("Receiver")
             receiver.transform.local_scale = Vector3(6, 4, 1)
-            receive_material = inx.Material.create_lit()
-            receive_material.frag_shader_name = "Queue Test Receiver"
+            receive_material = inx.Material.from_shader(str(shader))
             receive_renderer = receiver.add_component(inx.MeshRenderer)
             receive_renderer.mesh = mesh
             receive_renderer.material = receive_material
@@ -93,10 +84,13 @@ def main():
             images = []
             graph_revision = None
 
+            game_frames = GameFrames(native)
+
             def after_draw():
                 nonlocal phase, frames, changed, ticket, graph_revision
                 try:
-                    frames += 1
+                    if game_frames.advance():
+                        frames += 1
                     if ticket is None and frames >= changed + 10:
                         ticket = frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
@@ -133,6 +127,7 @@ def main():
                         renderer.enabled = True
                         material.render_queue = queues[phase - 1]
                         ticket, changed = None, frames
+                        game_frames.mark_changed()
                     if frames > 240:
                         raise AssertionError("Material queue GPU audit timed out")
                 except BaseException as error:

@@ -158,6 +158,7 @@ def main():
                             for i,renderer in enumerate(renderers):
                                 renderer.enabled=(i==3 or i==2 and phase in (10,14)) if phase<15 else i<2
                         changed,ticket=frames,None
+                        game_frames.mark_changed()
                     if frames>350:
                         raise AssertionError(('Raster state timeout',labels[phase]))
                 except BaseException as error:

@@ -7,6 +7,7 @@ from infernux.engine.ui import _game_view_statistics as statistics
 from infernux.engine.ui.game_view_panel import GameViewPanel
 from infernux.lib import CameraClearFlags, InxMaterial, PrimitiveType, SceneManager, Vector3
 from infernux.renderstack import DefaultDeferredPipeline, DefaultForwardPipeline
+from tests.gpu.renderer_fixture import GameFrames
 
 
 def test_deferred_fallback_tracks_published_opaque_materials(engine, scene):
@@ -21,7 +22,7 @@ def test_deferred_fallback_tracks_published_opaque_materials(engine, scene):
     fallback_pass = "DeferredForwardFallbackPass"
 
     def wait_for_pass(expected):
-        sequence = engine._game_screen_status(world)["completed_sequence"]
+        sequence = engine._game_screen_status(world)["accepted_sequence"]
         # A cold software driver must compile the deferred graph before it
         # can publish the first opaque-material pass list.
         deadline = monotonic() + 120.0
@@ -244,8 +245,8 @@ def test_startup_waits_for_active_scene_after_a_camera_free_publication(engine, 
             manager.unload_scene(incoming)
         for obj, active in original:
             obj.active = active
-        engine.set_game_camera_enabled(True)
         engine.set_render_pipeline(None)
+        pipeline.dispose()
 
 
 @pytest.mark.parametrize("presentation", ["visible", "hidden", "hidden-resident", "without-scene-view-world"])
@@ -257,6 +258,7 @@ def test_game_output_keeps_panel_subscription_across_scene_switch(engine, scene,
     pipeline = DefaultForwardPipeline()
     pipeline.msaa_samples = 1
     pipeline.shadows_enabled = False
+    scene_visible = engine.renderer_frame_snapshot["scene_view_visible"]
     engine.set_scene_view_visible(False)
     engine.set_game_camera_enabled(False)
     engine.set_render_pipeline(pipeline)
@@ -267,21 +269,43 @@ def test_game_output_keeps_panel_subscription_across_scene_switch(engine, scene,
         owner.main_camera = camera
         return camera
 
-    def wait_for_sample(camera, *, after_sequence=0):
-        deadline = monotonic() + 90.0
+    def wait_for_sample(camera, *, after_sequence=0, timeout=90.0):
+        deadline = monotonic() + timeout
         while True:
             engine.tick(1 / 60)
             sample = engine._acquire_game_screen(world)
+            assert monotonic() < deadline, engine._game_screen_status(world)
             if sample is not None and sample.sequence > after_sequence:
                 graph = engine.get_camera_render_graph(camera.component_id)
                 assert graph is not None and graph.execution_count > 0
                 return sample
-            assert monotonic() < deadline, engine._game_screen_status(world)
 
     try:
         first_camera = add_camera(scene, "Original Game camera")
         GameViewPanel._request_screen(panel, world, 128, 80, set())
         original = wait_for_sample(first_camera)
+        if presentation == "visible":
+            # Also exercise the missing-target transition in the full additive
+            # World with a resident Game output and an existing front image.
+            missing = scene.create_game_object("Offline monitor").add_component("Camera")
+            missing.render_to_texture = True
+            missing._require_cpp_component().target_texture_guid = "1234567890abcdef1234567890abcdef"
+            first_camera.enabled = False
+            deadline = monotonic() + 5
+            while True:
+                engine.tick(1 / 60)
+                status = engine._game_screen_status(world)
+                assert monotonic() < deadline, status
+                if status["no_camera"]:
+                    break
+            assert status["completed_sequence"] >= original.sequence
+            first_camera.enabled = True
+            previous = status["accepted_sequence"]
+            original = wait_for_sample(first_camera, after_sequence=previous, timeout=5)
+        frames = GameFrames(engine)
+        # The existing front image and any older work still in flight are
+        # ineligible even if polled for the first time after the boundary.
+        assert not frames.advance()
         if presentation in ("hidden", "hidden-resident"):
             consumer, _ = panel._screen_consumers[world]
             engine._request_game_screen(consumer, world, 128, 80, hidden=True)
@@ -310,6 +334,7 @@ def test_game_output_keeps_panel_subscription_across_scene_switch(engine, scene,
         assert pending["consumers"] == 1
         assert pending["retained_presentation"].sequence == original.sequence
         assert engine.game_presentation_ready
+        assert not frames.advance()
         assert engine.get_game_live_texture_id()
         replacement_scene = manager.create_scene("Replacement scene")
         manager.set_active_scene(replacement_scene)
@@ -331,6 +356,7 @@ def test_game_output_keeps_panel_subscription_across_scene_switch(engine, scene,
         assert manager._authoring_runtime_world_id == world
         replacement = wait_for_sample(add_camera(replacement_scene, "Replacement Game camera"))
         assert replacement.generation > original.generation
+        assert frames.advance()
         assert (replacement.width, replacement.height) == (128, 80)
         assert "retained_presentation" not in engine._game_screen_status(world)
         if presentation == "hidden":
@@ -354,7 +380,9 @@ def test_game_output_keeps_panel_subscription_across_scene_switch(engine, scene,
             engine._set_editor_view_world_provider(None)
         for consumer, _ in panel._screen_consumers.values():
             engine._release_game_screen(consumer)
+        engine.set_scene_view_visible(scene_visible)
         engine.set_render_pipeline(None)
+        pipeline.dispose()
 
 
 def test_game_statistics_count_instanced_draws_from_completed_screen(engine, scene):
@@ -386,12 +414,14 @@ def test_game_statistics_count_instanced_draws_from_completed_screen(engine, sce
     engine.set_game_camera_enabled(True)
     try:
         def sample_with_visible(visible):
+            changed = engine._game_screen_status(world)["accepted_sequence"]
             deadline = monotonic() + 10
             while True:
                 engine.request_full_speed_frame()
                 engine.tick(1 / 60)
                 sample = engine._game_screen_statistics(world)
-                if (sample and sample.get("cpu_mesh_candidates") == 4
+                if (sample and sample["sequence"] > changed and sample.get("counter_sequence", 0) > changed
+                        and sample.get("cpu_mesh_candidates") == 4
                         and sample.get("cpu_mesh_visible") == visible
                         and sample.get("gpu_mesh_candidates", 0) >= visible):
                     return sample
@@ -462,7 +492,7 @@ def test_camera_revisit_reuses_inline_mesh_gpu_uploads(engine, scene, prewarm):
 
     def visit(x):
         camera_obj.transform.position = Vector3(x, 0, -6)
-        previous = engine._game_screen_status(world)["completed_sequence"]
+        previous = engine._game_screen_status(world)["accepted_sequence"]
         deadline = monotonic() + 10
         while engine._game_screen_status(world)["completed_sequence"] < previous + 16:
             engine.request_full_speed_frame()

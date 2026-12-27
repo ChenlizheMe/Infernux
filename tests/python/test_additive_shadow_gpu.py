@@ -4,6 +4,7 @@ import time
 
 import pytest
 
+from tests.gpu.renderer_fixture import run_render_frames
 from infernux.lib import ConsolePanel, SceneManager
 from tests.gpu.additive_shadow_case import AdditiveShadowCase
 
@@ -47,15 +48,11 @@ def test_resident_light_shadow_pixels(engine, scene, tmp_path, path, static_cast
             except BaseException as error:
                 failures.append(error)
                 engine.exit()
-        engine.set_post_draw_callback(tick)
-        engine.run()
-        if failures:
-            raise failures[0]
+        run_render_frames(engine, tick, failures)
         assert len(observations) == len(case.phases)
         console = ConsolePanel()
         assert console.get_error_count() == console.get_warning_count() == 0
     finally:
-        engine.set_post_draw_callback(None)
         engine.set_render_pipeline(None)
         engine.set_game_camera_enabled(False)
         case.close()

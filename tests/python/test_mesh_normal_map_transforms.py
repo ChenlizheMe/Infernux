@@ -4,7 +4,7 @@ import json
 
 import numpy as np
 import pytest
-from tests.gpu.renderer_fixture import GameFrames
+from tests.gpu.renderer_fixture import GameFrames, run_render_frames
 
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel
@@ -127,6 +127,7 @@ def test_uv0_normal_mapping_matches_cpu_baked_geometry(
                         except IndexError:
                             return
                         mesh_ready_execution = execution
+                        frames.mark_changed()
                     elif engine.game_presentation_ready and execution > mesh_ready_execution:
                         ticket = engine.request_render_target_readback(True)
                 elif ticket.done:
@@ -144,17 +145,14 @@ def test_uv0_normal_mapping_matches_cpu_baked_geometry(
                     else:
                         case.change(phase)
                         mesh_ready_execution, ticket = None, None
+                        frames.mark_changed()
             except BaseException as error:
                 failures.append(error)
                 engine.exit()
 
-        engine.set_post_draw_callback(after_draw)
-        engine.run()
-        if failures:
-            raise failures[0]
+        run_render_frames(engine, after_draw, failures)
         assert phase == case.phases
     finally:
-        engine.set_post_draw_callback(None)
         engine.set_render_pipeline(None)
         engine.set_play_mode_rendering(previous_rendering)
         if case:

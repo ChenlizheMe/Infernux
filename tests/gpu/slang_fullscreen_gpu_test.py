@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 
 import numpy as np
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, GraphParameterBlockUpdate, SceneManager, Vector3
@@ -150,10 +151,13 @@ class Grayscale(shader.fullscreen):
         broken_source = None
         oversized_source = None
 
+        game_frames = GameFrames(native)
+
         def after_draw():
             nonlocal frame, changed, ticket, completed, broken_source, oversized_source, sequence
             try:
-                frame += 1
+                if game_frames.advance():
+                    frame += 1
                 native.request_full_speed_frame()
                 screen = native._game_screen_status(world)
                 if (ticket is None and frame >= changed + 6 and native.game_presentation_ready
@@ -264,6 +268,7 @@ class Grayscale(shader.fullscreen):
                         assert inx.Shader.reload(str(gray))
                     sequence = screen["accepted_sequence"]
                     changed, ticket = frame, None
+                    game_frames.mark_changed()
                 if frame > 160:
                     raise AssertionError("Author fullscreen readback timed out")
             except BaseException as error:

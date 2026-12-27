@@ -44,6 +44,7 @@ from infernux.lib import (
     Vector3,
     Physics,
     InputManager,
+    RenderPipelineCallback,
     native_dir,
 )
 from infernux.resources import resources_path, engine_ui_font_path, engine_font_cjk_path, engine_mono_font_path
@@ -227,6 +228,13 @@ def install_runtime_scheduler_bridge(runtime_scheduler, *, reset_callbacks=True)
     runtime_scheduler.bind_native_bridge(manager)
 
 
+class _HostResumePipeline(RenderPipelineCallback):
+    """No Scene or Game work belongs to the tick between two test owners."""
+
+    def render(self, context, camera):
+        pass
+
+
 @pytest.fixture(autouse=True)
 def _restore_native_host(engine, runtime_scheduler):
     """Return the shared host to an active frame boundary for each test."""
@@ -234,8 +242,18 @@ def _restore_native_host(engine, runtime_scheduler):
     # Exit leaves the driver suspended until the owner calls Run or Tick.
     # Restore the bridge first so callbacks belong to the incoming host.
     if engine.exit_requested:
-        engine.tick(0.0)
-    yield runtime_scheduler
+        engine.set_render_pipeline(_HostResumePipeline())
+        try:
+            engine.tick(0.0)
+        finally:
+            engine.set_render_pipeline(None)
+    # The default Game panel subscription is owned by the shared host, not by
+    # a Scene. Unloading the test's last camera can still retain its front image.
+    game_enabled = engine.is_game_camera_enabled()
+    try:
+        yield runtime_scheduler
+    finally:
+        engine.set_game_camera_enabled(game_enabled)
 
 
 @pytest.fixture()

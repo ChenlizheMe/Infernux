@@ -200,6 +200,7 @@ def main():
                         else:
                             edit(caster_file, caster_source())
                         ticket, changed = None, frame
+                        game_frames.mark_changed()
                     if frame > 200:
                         raise AssertionError('Shadow audit timeout')
                 except BaseException as exc:

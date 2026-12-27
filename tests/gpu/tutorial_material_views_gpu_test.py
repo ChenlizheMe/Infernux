@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 
 import numpy as np
+from renderer_fixture import GameFrames, SceneFrames
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, LightShadows, SceneManager, Vector3
@@ -90,16 +91,23 @@ def main():
             preview_reads = {}
             preview_key = 'mat|' + material.guid
 
+            game_frames = GameFrames(native)
+            scene_frames = SceneFrames(native)
+            scene_count = 0
+
             def after_draw():
-                nonlocal phase, frames, changed, tickets, complete, stack
+                nonlocal phase, frames, changed, tickets, complete, stack, scene_count
                 try:
-                    frames += 1
+                    if scene_frames.advance():
+                        scene_count += 1
+                    if game_frames.advance():
+                        frames += 1
                     native.query_or_schedule_material_preview(preview_key, str(path), json.dumps(material.serialize_document()), 0, True)
                     native.pump_preview_tasks()
                     tasks = [s for s in native.preview_task_snapshots if s['kind'] == 'material' and s['resource_key'] == preview_key]
                     ready = tasks and tasks[0]['ready_generation'] == tasks[0]['generation'] and tasks[0]['texture_id'] != 0
                     preview = measure_preview_pixels(native, tasks[0], preview_reads) if ready else None
-                    if tickets is None and frames >= changed + 10 and preview is not None:
+                    if tickets is None and frames >= changed + 10 and scene_count >= 10 and preview is not None:
                         tickets = [frontend.request_render_target_readback(False), frontend.request_render_target_readback(True)]
                     elif tickets is not None and preview is not None and all(t.done for t in tickets):
                         label, color_index = plans[phase]
@@ -154,6 +162,8 @@ def main():
                             for index, obj in enumerate(objects):
                                 obj.transform.position = Vector3((-.8, .8)[index], .5 if phase == 4 else 0, 0)
                         changed, tickets = frames, None
+                        scene_count = 0
+                        game_frames.mark_changed()
                     if frames > 400:
                         raise AssertionError(('Tutorial view/preview timeout', tasks))
                 except BaseException as error:

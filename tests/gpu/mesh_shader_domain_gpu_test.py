@@ -119,6 +119,7 @@ def main():
                         pair = wrong_pair if phases[phase] == 'rejected_edit' else ('infernux/standard', 'infernux/unlit')
                         material.vert_shader_name, material.frag_shader_name = pair
                         changed = frames
+                        game_frames.mark_changed()
                         ticket = None
                     if frames > 300:
                         raise AssertionError('Mesh shader domain GPU audit timed out')

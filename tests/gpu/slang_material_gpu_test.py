@@ -6,6 +6,7 @@ import tempfile
 
 import numpy as np
 from PIL import Image
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.core.asset_types import TextureImportSettings, TextureCompression
@@ -110,8 +111,10 @@ def main():
             camera.transform.position = Vector3(0, 0, -5)
             camera.add_component(inx.Camera)
             materials = []
+            meshes = []
             for index in range(2):
                 obj = scene.create_game_object("网格" + str(index))
+                meshes.append(obj)
                 obj.transform.position = Vector3(-0.75 + 1.5 * index, 0.35 * (1 - 2 * index), 0)
                 renderer = obj.add_component(inx.MeshRenderer)
                 renderer.set_inline_mesh_data(
@@ -158,23 +161,21 @@ class Fill(shader.fullscreen):
             frame = changed = phase = 0
             ticket = baseline = baseline_retirements = None
 
+            game_frames = GameFrames(native, meshes=meshes)
+
             def after_draw():
                 nonlocal frame, changed, phase, ticket, baseline, baseline_retirements, completed
                 try:
-                    frame += 1
+                    if game_frames.advance():
+                        frame += 1
                     AssetManager.flush_pending_gpu_texture_reloads()
                     if ticket is None and frame >= changed + 10:
                         ticket = frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
                         pixels = ticket.result_numpy().copy().astype(np.float32)
-                        # Inline meshes use the normal asynchronous upload lane.
-                        # The initial numeric check starts after both are drawable.
-                        if phase == 0 and any(np.count_nonzero(np.max(pixels[:, begin:begin + 80, :3], axis=-1) > 0.05) <= 50
-                                              for begin in (0, 80)):
-                            if frame > 80:
-                                raise AssertionError("Initial mesh uploads did not become drawable")
-                            changed, ticket = frame, None
-                            return
+                        if phase == 0:
+                            for begin in (0, 80):
+                                assert np.count_nonzero(np.max(pixels[:, begin:begin + 80, :3], axis=-1) > 0.05) > 50
                         for index, tint in enumerate(((0.2, 0.4, 0.8, 0), (0.8, 0.2, 0.3, 0))):
                             transform = matrix.T if phase >= 2 and index == 0 else matrix
                             gain = 0.25 if phase >= 1 and index == 0 else 0.75
@@ -243,6 +244,7 @@ class Fill(shader.fullscreen):
                             materials[0].set_texture("image", "black")
                             materials[0].set_texture("detail", "white")
                         changed, ticket = frame, None
+                        game_frames.mark_changed()
                     if frame > 300:
                         raise AssertionError("Mesh author audit did not finish")
                 except BaseException as error:

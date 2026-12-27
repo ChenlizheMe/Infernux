@@ -123,6 +123,7 @@ def main():
                             pipeline.duplicate = False
                             host.stack.invalidate_graph()
                             changed = frames
+                            game_frames.mark_changed()
                         return
                     if not game_frames.advance():
                         return
@@ -155,6 +156,7 @@ def main():
                         elif phase==5:host.stack.effect_slots=[]
                         host.stack.invalidate_graph()
                         changed=frames;ticket=None
+                        game_frames.mark_changed()
                     if frames>220:raise AssertionError('Recovery proof timed out')
                 except BaseException as error:
                     failures.append(error);native.exit()

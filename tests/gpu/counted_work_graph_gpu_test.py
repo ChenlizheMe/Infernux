@@ -5,6 +5,7 @@ from time import monotonic
 
 import numpy as np
 
+from renderer_fixture import GameFrames
 from infernux import Engine, RenderTexture, buffer, compute
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, LightType, SceneManager
@@ -335,10 +336,13 @@ def main():
             failure = None
             deadline = monotonic() + 20
 
+            game_frames = GameFrames(native)
+
             def after_draw():
                 nonlocal phase, frame, request_frame, ticket, failure
                 try:
-                    frame += 1
+                    if game_frames.advance():
+                        frame += 1
                     errors = [entry for entry in console._get_visible_log_snapshot(1000)
                               if entry["level"] in ("ERROR", "FATAL")]
                     assert not errors, errors
@@ -366,6 +370,7 @@ def main():
                             if len(history_values) == 4:
                                 frontend.resize_game_render_target(17, 11)
                             ticket, request_frame = None, frame
+                            game_frames.mark_changed()
                             return
                         if phase == len(REQUESTS):
                             assert pixels.shape == (9, 13, 3), pixels.shape
@@ -375,6 +380,7 @@ def main():
                             phase += 1
                             frontend.set_render_pipeline(TemporalWorkPipeline(history_writer))
                             ticket, request_frame = None, frame
+                            game_frames.mark_changed()
                             return
                         width = 5 if phase < 2 else 11
                         light_count = 1 if phase < 2 else 2
@@ -389,6 +395,7 @@ def main():
                               f"{width}-pixel persistent sources, and culled the unused branch", flush=True)
                         phase += 1
                         ticket, request_frame = None, frame
+                        game_frames.mark_changed()
                         if phase == len(REQUESTS):
                             frontend.resize_game_render_target(13, 9)
                             frontend.set_render_pipeline(TextureOnlyWorkPipeline(color_writer))

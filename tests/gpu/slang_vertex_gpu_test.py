@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 
 import numpy as np
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, SceneManager, Vector3
@@ -101,9 +102,18 @@ class NotMesh(shader.fullscreen):
                       "typed_bool_off", "typed_bool_restore", "typed_uint_off", "typed_uint_restore")
             rejected = rejected_sample = None
 
+            game_frames = GameFrames(native)
+
             def after_draw():
                 nonlocal frame, changed, phase, ticket, baseline, baseline_center, complete, rejected, rejected_sample
                 try:
+                    fresh = game_frames.advance()
+                    if phase in (9, 11, 13):
+                        if not any(row["level"] in ("ERROR", "FATAL")
+                                   for row in console._get_visible_log_snapshot(2000)):
+                            return
+                    elif not fresh and ticket is None:
+                        return
                     frame += 1
                     if ticket is None and frame >= changed + 8:
                         ticket = frontend.request_render_target_readback(True)
@@ -198,6 +208,7 @@ class NotMesh(shader.fullscreen):
                         elif phase in (19, 20):
                             material.set_uint("marker", 4275878552 if phase == 20 else 0)
                         changed, ticket = frame, None
+                        game_frames.mark_changed()
                     if frame > 300:
                         raise AssertionError(("Vertex GPU timeout", labels[phase]))
                 except BaseException as error:

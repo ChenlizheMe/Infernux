@@ -210,7 +210,7 @@ class BrokenFullscreen(shader.fullscreen):
             engine.tick(1 / 60)
 
     try:
-        initial_sequence = engine._game_screen_status(world)["completed_sequence"]
+        initial_sequence = engine._game_screen_status(world)["accepted_sequence"]
         tick_until(lambda: host.accepted is False or
                    engine._game_screen_status(world)["completed_sequence"] > initial_sequence)
         assert host.accepted is False
@@ -221,7 +221,7 @@ class BrokenFullscreen(shader.fullscreen):
                        if "Render graph 'Cold fullscreen compile'" in entry["message"])
         assert cause in diagnostic
 
-        sequence = engine._game_screen_status(world)["completed_sequence"]
+        sequence = engine._game_screen_status(world)["accepted_sequence"]
         source.write_text(valid, encoding="utf-8")
         assert database.reimport_asset(str(source))
         tick_until(lambda: host.accepted and engine._game_screen_status(world)["completed_sequence"] > sequence)

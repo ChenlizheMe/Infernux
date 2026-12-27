@@ -4,6 +4,7 @@ import time
 
 import pytest
 
+from tests.gpu.renderer_fixture import run_render_frames
 from infernux.core.assets import AssetManager
 from infernux.core.material import Material
 from infernux.debug import DebugConsole, LogType
@@ -20,6 +21,14 @@ _FRAME_COLORS = ((1, 1, 1), (1, 0, 1), (0, 1, 1), (1, 1, 0))
 def _matches_phase(rgb, phase):
     # The phase tag passes through the same floating-point color conversion as the UI.
     return all(abs(float(value) - channel) < 0.001 for value, channel in zip(rgb, _FRAME_COLORS[phase]))
+
+
+def _phase_ready(state, frame, screen):
+    # Recording and completion can alternate on a busy device. Both are
+    # required for this phase, but need not occur on the same host tick.
+    if frame['game_render_graph_current_executed']:
+        state['recorded'] = True
+    return state['recorded'] and screen['completed_sequence'] > state['phase_execution']
 
 
 def ui_shader_source(shader_id, domain, color, *, library=None, material_properties=False):
@@ -74,7 +83,7 @@ def test_missing_ui_shader_skips_draw_and_recovers_on_asset_publication(engine, 
     previous_samples = engine.get_msaa_samples()
     engine.set_msaa_samples(4)
     engine.resize_game_render_target(64, 64)
-    state = {'phase': 0, 'ticket': None, 'frames': 0, 'phase_execution': None}
+    state = {'phase': 0, 'ticket': None, 'frames': 0, 'phase_execution': None, 'recorded': False}
     errors = []
 
     class Submission:
@@ -103,21 +112,18 @@ def test_missing_ui_shader_skips_draw_and_recovers_on_asset_publication(engine, 
             ticket = state['ticket']
             if ticket is not None and not ticket.done:
                 return
-            if ticket is None and not engine.game_presentation_ready:
-                return
             frame = engine.renderer_frame_snapshot
-            execution = engine._game_screen_status(world_id)['completed_sequence']
-            if ticket is None and not execution:
-                return
+            screen = engine._game_screen_status(world_id)
             if ticket is None:
-                if not frame['game_render_graph_current_executed'] or execution == state['phase_execution']:
+                if not _phase_ready(state, frame, screen) or not engine.game_presentation_ready:
                     return
                 state['ticket'] = engine.request_render_target_readback(True)
                 return
             assert not ticket.error, ticket.error
             pixels = ticket.result_numpy()
             state['ticket'] = None
-            state['phase_execution'] = execution
+            state['recorded'] = False
+            state['phase_execution'] = screen['accepted_sequence']
             # The Game readback can complete on a frame submitted before the
             # asset edit. The default-material rectangle labels each phase
             # independently of the custom material being tested.
@@ -145,12 +151,10 @@ def test_missing_ui_shader_skips_draw_and_recovers_on_asset_publication(engine, 
     try:
         engine.set_game_camera_enabled(True)
         engine.set_render_pipeline(RuntimeScreenUIRenderPipeline(Submission(), RenderStackPipeline()))
-        engine.set_post_draw_callback(after_draw)
-        engine.run()
-        assert not errors, repr(errors)
+        state['phase_execution'] = engine._game_screen_status(world_id)['accepted_sequence']
+        run_render_frames(engine, after_draw, errors)
         assert state['phase'] == 4
     finally:
-        engine.set_post_draw_callback(None)
         engine.set_render_pipeline(None)
         engine.set_game_camera_enabled(False)
         engine.get_screen_ui_renderer().begin_frame(64, 64)
@@ -206,7 +210,8 @@ def test_actual_ui_draw_consumes_prepared_dependency_and_rejects_invalid_saves(
     engine.resize_game_render_target(64, 64)
     renderer = engine.get_screen_ui_renderer()
     renderer_samples = engine.get_msaa_samples()
-    state = {'frames': 0, 'phase': 0, 'ticket': None, 'submissions': 0, 'msaa_rebuilds': 0, 'phase_execution': None}
+    state = {'frames': 0, 'phase': 0, 'ticket': None, 'submissions': 0, 'msaa_rebuilds': 0,
+             'phase_execution': None, 'recorded': False}
     samples, errors = [], []
 
     class Submission:
@@ -252,16 +257,14 @@ def test_actual_ui_draw_consumes_prepared_dependency_and_rejects_invalid_saves(
                 assert state['msaa_rebuilds'] <= 2
                 renderer = current_renderer
                 renderer_samples = engine.get_msaa_samples()
+                state['recorded'] = False
+                state['phase_execution'] = engine._game_screen_status(world_id)['accepted_sequence']
                 return
             ticket = state['ticket']
-            if ticket is None and not engine.game_presentation_ready:
-                return
             frame = engine.renderer_frame_snapshot
-            execution = engine._game_screen_status(world_id)['completed_sequence']
-            if ticket is None and not execution:
-                return
+            screen = engine._game_screen_status(world_id)
             if ticket is None and (
-                not frame['game_render_graph_current_executed'] or execution == state['phase_execution']
+                not _phase_ready(state, frame, screen) or not engine.game_presentation_ready
             ):
                 return
             observation = {
@@ -288,7 +291,8 @@ def test_actual_ui_draw_consumes_prepared_dependency_and_rejects_invalid_saves(
             pixels = ticket.result_numpy()
             assert pixels.shape == (64, 64, 4) and str(pixels.dtype) == 'float16'
             state['ticket'] = None
-            state['phase_execution'] = execution
+            state['recorded'] = False
+            state['phase_execution'] = screen['accepted_sequence']
             if not _matches_phase(pixels[4, 4, :3], state['phase']):
                 return
             sample = pixels[32, 32].tolist()
@@ -327,14 +331,12 @@ def test_actual_ui_draw_consumes_prepared_dependency_and_rejects_invalid_saves(
     try:
         engine.set_game_camera_enabled(True)
         engine.set_render_pipeline(RuntimeScreenUIRenderPipeline(Submission(), RenderStackPipeline()))
-        engine.set_post_draw_callback(after_draw)
-        engine.run()
-        assert not errors, repr(errors)
+        state['phase_execution'] = engine._game_screen_status(world_id)['accepted_sequence']
+        run_render_frames(engine, after_draw, errors)
         assert state['phase'] == 4
         if initial_samples == 1:
             assert state['msaa_rebuilds'] >= 1, 'The 1x-to-default-4x startup transition was not exercised'
     finally:
-        engine.set_post_draw_callback(None)
         engine.set_render_pipeline(None)
         engine.set_game_camera_enabled(False)
         engine.get_screen_ui_renderer().begin_frame(64, 64)

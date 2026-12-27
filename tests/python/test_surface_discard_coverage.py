@@ -7,7 +7,7 @@ import pytest
 
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, SceneManager
-from tests.gpu.renderer_fixture import GameFrames
+from tests.gpu.renderer_fixture import GameFrames, run_render_frames
 
 from tests.gpu.surface_discard_case import STEPS, SurfaceDiscardCase
 from tests.gpu.surface_discard_diagnostics import SurfaceDiscardEvidence
@@ -77,14 +77,12 @@ def test_surface_discard_survives_material_alpha_clip_switch(engine, scene, tmp_
                     else:
                         case.change(STEPS[phase])
                         ticket, changed = None, execution
+                        frames.mark_changed()
             except BaseException as error:
                 failures.append(error)
                 engine.exit()
 
-        engine.set_post_draw_callback(after_draw)
-        engine.run()
-        if failures:
-            raise failures[0]
+        run_render_frames(engine, after_draw, failures)
         assert phase == len(STEPS)
     except BaseException as error:
         logs = []
@@ -95,7 +93,6 @@ def test_surface_discard_survives_material_alpha_clip_switch(engine, scene, tmp_
         evidence.export_failure(error, logs)
         raise
     finally:
-        engine.set_post_draw_callback(None)
         engine.set_render_pipeline(None)
         engine.set_play_mode_rendering(previous_rendering)
         if case is not None:

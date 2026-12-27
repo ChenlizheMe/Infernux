@@ -2,6 +2,7 @@
 import argparse,json,tempfile
 from pathlib import Path
 import numpy as np
+from renderer_fixture import GameFrames, TemporalReadback
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import CameraClearFlags,ConsolePanel,SceneManager,Vector3,vec4f,LightType
@@ -70,6 +71,7 @@ def main():
         router.shared=Shared();router.shared.builds=0;router.shared.views={};router.shared.msaa_samples=1;router.shared.shadow_resolution=256
         router.monitor=Monitor();router.monitor.builds=0
         proof={'scope':'Two spatially separated cameras share one built-in pipeline with differently colored point lights and material layer masks. Change one light independently, move cameras/geometry, reverse order, resize one target and exactly restore. GPU lighting evidence, not a shadow/history claim.','pipeline':args.pipeline,'phases':[]};failures=[];complete=False
+        readback = None
         try:
             frontend.init_renderer(160,120,str(project));frontend.resize_game_render_target(160,120)
             native.set_scene_view_visible(False);native.set_editor_fps_cap(240);native.set_editor_idle_fps(0)
@@ -93,14 +95,24 @@ def main():
                 light=light_owner.add_component(inx.Light);light.light_type=LightType.Point;light.color=color[:3];light.intensity=4;light.range=12;light.culling_mask=1<<i;lights.append(light)
             owner=scene.create_game_object('Monitor');owner.transform.position=Vector3(0,0,-5);monitor=owner.add_component(inx.Camera);monitor.culling_mask=0;monitor.depth=-1;scene.main_camera=monitor
             router.monitor_id=monitor.component_id;router.monitor.targets=targets
-            frontend.set_render_pipeline(router);native.set_game_camera_enabled(True)
+            frontend.set_render_pipeline(router)
+            readback = TemporalReadback(native, 'test/view_lighting', 160, 120)
             phases=('initial','red_dimmed','red_restored','camera_a_moved','object_b_moved','order_reversed','target_a_resized','restored')
             frame=0;changed=0;phase=0;ticket=None;initial=None;previous=None
+            game_frames = GameFrames(native, producers=cameras, meshes=objects)
+            temporal = getattr(router.shared, 'temporal_aa', False)
+
             def after_draw():
                 nonlocal frame,changed,phase,ticket,initial,previous,complete
                 try:
-                    frame+=1
-                    if ticket is None and frame>=changed+8:ticket=frontend.request_render_target_readback(True)
+                    if game_frames.advance():
+                        frame += 1
+                    if ticket is None and frame >= changed + 8:
+                        if temporal:
+                            if not readback.ready(cameras, monitor=monitor):
+                                return
+                            assert native.renderer_frame_snapshot['game_valid_temporal_history_count'] >= 4
+                        ticket = frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
                         pixels=ticket.result_numpy().copy().astype(np.float32);left=pixels[:,:80,:3];right=pixels[:,80:,:3]
                         red=np.any(left>.1,axis=-1)
@@ -110,6 +122,14 @@ def main():
                         assert red.sum()>50 and blue.sum()>50,(red.sum(),blue.sum())
                         if phase in (0,2):assert float(left[...,0][red].mean())>float(left[...,2][red].mean())+.15 and float(right[...,2][blue].mean())>float(right[...,0][blue].mean())+.15
                         record={'phase':phases[phase],'left_red_mean':float(left[...,0][red].mean()),'right_blue_mean':float(right[...,2][blue].mean()),'left_geometry_pixels':int(red.sum()),'right_geometry_pixels':int(blue.sum()),'left_centroid':float(np.where(red)[1].mean()),'right_centroid':float(np.where(blue)[1].mean()),'shared_builds':router.shared.builds,'views':router.shared.views.copy(),'monitor_id':router.monitor.native_id,'target_sizes':[[t.width,t.height] for t in targets]}
+                        if phase == 1:
+                            # Dimming can push edge pixels below the coverage
+                            # threshold. Compare exactly the original footprint.
+                            source = initial[:, :80, :3]
+                            footprint = np.any(source > .1, axis=-1)
+                            dimmed = left[..., 0][footprint]
+                            assert np.all(dimmed <= source[..., 0][footprint])
+                            record['left_red_mean'] = float(dimmed.mean())
                         print(record,flush=True)
                         assert router.shared.builds==1 and router.monitor.builds==1,record
                         assert len(record['views'])==2 and all(v['visible']==1 and v['output_samples']==1 for v in record['views'].values()),record
@@ -120,7 +140,8 @@ def main():
                         else:
                             assert record['views']==proof['phases'][0]['views'],record
                             if phase==1:
-                                np.testing.assert_array_equal(pixels[:,80:],previous[:,80:]);assert record['left_red_mean']<proof['phases'][0]['left_red_mean']-.05
+                                np.testing.assert_array_equal(pixels[:, 80:], previous[:, 80:])
+                                assert record['left_red_mean'] < proof['phases'][0]['left_red_mean'] - .05, record
                             elif phase==2:np.testing.assert_array_equal(pixels,initial)
                             elif phase==3:
                                 np.testing.assert_array_equal(pixels[:,80:],previous[:,80:]);assert record['left_centroid']<proof['phases'][0]['left_centroid']-3
@@ -141,13 +162,18 @@ def main():
                         else:
                             owners[0].transform.position=Vector3(0,0,-5);objects[1].transform.position=Vector3(100.4,0,0)
                             cameras[0].depth=1;cameras[1].depth=2;monitor.depth=-1;assert targets[0].resize(53,29)
+                        if temporal:
+                            readback.resume()
                         changed=frame;ticket=None
+                        game_frames.mark_changed()
                     if frame>180:raise AssertionError('Shared camera audit timed out')
                 except BaseException as exc:failures.append(exc);native.exit()
             native.set_post_draw_callback(after_draw);native.set_play_mode_rendering(True);native.run()
             if failures:raise failures[0]
             assert complete
         finally:
+            if readback is not None:
+                readback.release()
             frontend.set_render_pipeline(None);router.dispose();native.cleanup()
         print(json.dumps(proof,indent=2),flush=True)
         print('PASS view-lighting '+args.pipeline,flush=True)

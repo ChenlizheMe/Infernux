@@ -4,6 +4,7 @@ import time
 
 import pytest
 
+from tests.gpu.renderer_fixture import run_render_frames
 from infernux.engine.runtime_screen_ui import RuntimeScreenUISubmission
 from infernux.engine.runtime_screen_ui_pipeline import RuntimeScreenUIRenderPipeline
 from infernux.lib import SceneManager
@@ -81,12 +82,9 @@ def test_button_top_center_bottom_align_visible_text(engine, scene, capfd, label
         world = SceneManager.instance()._authoring_runtime_world_id
         deadline = time.monotonic() + 30.0
         state['phase_sequence'] = engine._game_screen_status(world)['accepted_sequence']
-        engine.set_post_draw_callback(after_draw)
-        engine.run()
-        assert not errors, repr(errors)
+        run_render_frames(engine, after_draw, errors)
         assert state['phase'] == 3
     finally:
-        engine.set_post_draw_callback(None)
         engine.set_render_pipeline(None)
         engine.set_game_camera_enabled(False)
         engine.get_screen_ui_renderer().begin_frame(256, 128)

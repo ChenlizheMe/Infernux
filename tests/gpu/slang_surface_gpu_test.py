@@ -5,6 +5,7 @@ import tempfile
 
 import numpy as np
 from PIL import Image
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import CameraClearFlags, ConsolePanel, LightShadows, LightType, SceneManager, Vector3, vec4f
@@ -210,17 +211,19 @@ class ReferenceTranslate(shader.vert):
             frame = changed = phase = side = 0
             ticket = expected = override_reference = None
 
+            game_frames = GameFrames(native, meshes=[obj])
+
             def after_draw():
                 nonlocal frame, changed, phase, side, ticket, expected, complete, override_reference
                 try:
-                    frame += 1
+                    if game_frames.advance():
+                        frame += 1
                     if ticket is None and frame >= changed + 8:
                         ticket = frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
                         pixels = ticket.result_numpy().copy().astype(np.float32)
-                        if phase == side == 0 and np.max(pixels[..., :3]) < .05 and frame < 80:
-                            changed, ticket = frame, None
-                            return
+                        if phase == side == 0:
+                            assert np.max(pixels[..., :3]) >= .05
                         errors = [row for row in console._get_visible_log_snapshot(2000) if row["level"] in ("ERROR", "FATAL")]
                         assert not errors, errors
                         if side == 0:
@@ -293,6 +296,7 @@ class ReferenceTranslate(shader.vert):
                                 seconds = {1: .5, 4: 1., 7: 2.}[phase]
                                 occluder_renderer.submit_animation_pose("Scale", seconds, seconds / 3, loop=False)
                         changed, ticket = frame, None
+                        game_frames.mark_changed()
                     if frame > 500:
                         raise AssertionError("Surface audit did not complete")
                 except BaseException as error:

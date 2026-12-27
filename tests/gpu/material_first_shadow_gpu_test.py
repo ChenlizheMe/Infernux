@@ -9,6 +9,7 @@ from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, InxMaterial, LightShadows, SceneManager, Vector3
 from infernux.renderstack.default_forward_pipeline import DefaultForwardPipeline
 from infernux.renderstack.forward_parameters import MSAASamples
+from renderer_fixture import GameFrames
 
 
 def main() -> int:
@@ -47,14 +48,17 @@ def main() -> int:
             pipeline.shadow_resolution = 256
             frontend.set_render_pipeline(pipeline)
             engine.set_game_camera_enabled(True)
+            frames = GameFrames(engine)
             frame = 0
+            linked = False
             initial_descriptors = 0
 
             def after_draw():
-                nonlocal frame, initial_descriptors, completed
+                nonlocal frame, initial_descriptors, linked, completed
                 try:
-                    frame += 1
-                    if frame == 2:
+                    if frames.advance():
+                        frame += 1
+                    if not linked and frame == 2:
                         initial_descriptors = engine.gpu_residency_snapshot["material_descriptor_set_count"]
                         fragment = assets / "FirstShadow.frag.py"
                         fragment.write_text('''import infernux.shader as shader
@@ -74,7 +78,11 @@ class FirstShadow(shader.surface):
                         material.frag_shader_name = "First Shadow Surface"
                         renderer.set_material(0, material)
                         renderer.enabled = True
-                    elif frame > 2:
+                        linked = True
+                        frames.mark_changed()
+                    elif linked:
+                        # Inspect every callback, including the first executed
+                        # draw before its output can become presentation-ready.
                         diagnostics = console._get_visible_log_snapshot(1000)
                         shadow_failures = [entry for entry in diagnostics if "EnsureShadowMaterialBinding:" in entry["message"] or "linked Shadow variant is unavailable" in entry["message"]]
                         assert not shadow_failures, shadow_failures

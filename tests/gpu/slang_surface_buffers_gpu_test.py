@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 
 import numpy as np
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, SceneManager, Vector3
@@ -164,10 +165,13 @@ def main():
             frame = changed = phase = 0
             ticket = initial = None
 
+            game_frames = GameFrames(native, meshes=[obj])
+
             def after_draw():
                 nonlocal frame, changed, phase, ticket, initial, complete
                 try:
-                    frame += 1
+                    if game_frames.advance():
+                        frame += 1
                     if ticket is None and frame >= changed + 8:
                         ticket = frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
@@ -176,9 +180,6 @@ def main():
                         green = (pixels[..., 1] > .9) & (pixels[..., 0] < .05) & (pixels[..., 2] < .05)
                         bad = (pixels[..., 0] > .9) & (pixels[..., 2] > .9)
                         covered = red | green
-                        if phase == 0 and not covered.any() and not bad.any() and frame < 80:
-                            changed, ticket = frame, None
-                            return
                         record = {"phase": phase, "covered": int(covered.sum()), "moving": int(green.sum()), "mismatch": int(bad.sum()), "builds": pipeline.builds}
                         print(record, flush=True)
                         if bad.any():
@@ -211,6 +212,7 @@ def main():
                             source.write_text(SURFACE.replace("self.clip_edge,", "self.clip_edge + 0.25,") if phase == 5 else SURFACE, encoding="utf8")
                             assert inx.Shader.reload(str(source))
                         changed, ticket = frame, None
+                        game_frames.mark_changed()
                     if phase == 3:
                         obj.transform.position = Vector3(obj.transform.position.x + .02, 0, 0)
                     if frame > 250:

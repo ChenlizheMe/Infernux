@@ -106,7 +106,7 @@ def main():
             frontend.set_render_pipeline(router);native.set_game_camera_enabled(True)
             phases=('unshadowed','left_shadow_enabled','left_shadow_restored','both_shadows','order_reversed','restored')
             frame=0;changed=0;phase=0;ticket=None;initial=None;previous=None
-            game_frames=GameFrames(native)
+            game_frames=GameFrames(native, producers=cameras, meshes=objects)
             def after_draw():
                 nonlocal frame,changed,phase,ticket,initial,previous,complete
                 try:
@@ -117,10 +117,6 @@ def main():
                         pixels=ticket.result_numpy().copy().astype(np.float32);left=pixels[:,:80,:3];right=pixels[:,80:,:3]
                         red=np.any(left>.1,axis=-1)
                         blue=np.any(right>.1,axis=-1)
-                        # Imported meshes use the asynchronous upload lane. Start
-                        # the shadow audit once both views have real geometry.
-                        if phase==0 and (red.sum()<=50 or blue.sum()<=50) and frame<500:
-                            changed=frame;ticket=None;return
                         if red.sum()<=50 or blue.sum()<=50:
                             print('Unexpected view colors '+json.dumps({'left_max':left.max(axis=(0,1)).tolist(),'right_max':right.max(axis=(0,1)).tolist(),'left_unique':np.unique(left.reshape(-1,3),axis=0).tolist()[:15],'right_unique':np.unique(right.reshape(-1,3),axis=0).tolist()[:15],'console':console._get_visible_log_snapshot(2000)}),flush=True)
                         assert red.sum()>50 and blue.sum()>50,(red.sum(),blue.sum())
@@ -155,6 +151,7 @@ def main():
                             lights[0].shadows=LightShadows.NoShadows;lights[1].shadows=LightShadows.NoShadows
                             cameras[0].depth=1;cameras[1].depth=2;monitor.depth=-1
                         changed=frame;ticket=None
+                        game_frames.mark_changed()
                     if frame>700:raise AssertionError('Shared camera audit timed out')
                 except BaseException as exc:failures.append(exc);native.exit()
             native.set_post_draw_callback(after_draw);native.set_play_mode_rendering(True);native.run()

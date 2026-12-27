@@ -258,6 +258,7 @@ def main():
                         elif phase==13:
                             source.set_float('multiplier',2.);mount(slots([effects['Scale'],effects['Offset']]))
                         changed,ticket=frames,None
+                        game_frames.mark_changed()
                     if frames>350:
                         raise AssertionError(('Group order GPU timeout',plans[phase][0]))
                 except BaseException as error:

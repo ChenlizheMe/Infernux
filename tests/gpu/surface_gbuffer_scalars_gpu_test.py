@@ -161,6 +161,7 @@ with tempfile.TemporaryDirectory(prefix='infernux-gbuffer-scalar-contract-') as 
                         material.set_float('scalar0',a);material.set_float('scalar1',b)
                     phase+=1
                     changed=frame;ticket=None
+                    game_frames.mark_changed()
                 if frame>110:raise AssertionError('GBuffer scalar GPU audit did not complete')
             except BaseException as exc:failures.append(exc);native.exit()
         native.set_post_draw_callback(after_draw);native.set_play_mode_rendering(True);native.run()

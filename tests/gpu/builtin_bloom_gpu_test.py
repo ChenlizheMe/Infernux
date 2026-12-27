@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 
 import numpy as np
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.asset_ref import RenderEffectRef
 from infernux.core.assets import AssetManager
@@ -117,10 +118,13 @@ class Source(shader.fullscreen):
                  (1.5, (.2, .6, 1.), .3), (.8, (1., .2, .1), 1.))
         phase, frame, changed, ticket, initial_builds = 0, 0, 0, None, None
 
+        game_frames = GameFrames(native)
+
         def after_draw():
             nonlocal phase, frame, changed, ticket, completed, initial_builds
             try:
-                frame += 1
+                if game_frames.advance():
+                    frame += 1
                 if ticket is None and frame >= changed + 8:
                     ticket = frontend.request_render_target_readback(True)
                 elif ticket is not None and ticket.done:
@@ -144,6 +148,7 @@ class Source(shader.fullscreen):
                     effect.set_color("tint", *tint)
                     effect.set_float("scatter", scatter)
                     changed, ticket = frame, None
+                    game_frames.mark_changed()
                 if frame > 150:
                     raise AssertionError("Built-in Bloom readback timed out")
             except BaseException as error:

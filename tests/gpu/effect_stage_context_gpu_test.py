@@ -180,6 +180,7 @@ class Probe(shader.fullscreen):
                         phase += 1
                         bindings[0].source.set_float("strength", (1., 2., 1.)[phase])
                         changed = frames
+                        game_frames.mark_changed()
                         ticket = None
                     if frames > 100:
                         raise AssertionError("Stage context GPU proof timed out")

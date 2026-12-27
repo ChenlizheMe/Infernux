@@ -8,6 +8,7 @@ import numpy as np
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.lib import ConsolePanel, InxMaterial, SceneManager, Vector3
+from infernux.renderstack.forward_parameters import MSAASamples
 from renderer_fixture import GameFrames
 
 VERTEX = '''import infernux.shader as shader
@@ -157,7 +158,7 @@ def main():
                 pipeline = base()
                 pipeline.shadow_resolution = 256
                 if base is not inx.renderstack.DefaultDeferredPipeline:
-                    pipeline.msaa_samples = samples
+                    pipeline.msaa_samples = MSAASamples(samples)
                 else:
                     pipeline.temporal_aa = False
                 frontend.set_render_pipeline(pipeline)
@@ -171,8 +172,10 @@ def main():
                 nonlocal plan, phase, frame, changed_seq, ticket, baseline, complete
                 try:
                     native.request_full_speed_frame()
+                    if not game_frames.advance():
+                        return
                     screen = native._game_screen_status(world)
-                    if not game_frames.advance() or native.pending_mesh_gpu_upload_count > 0:
+                    if native.pending_mesh_gpu_upload_count > 0:
                         changed_seq = screen['accepted_sequence']
                         return
                     frame += 1
@@ -188,10 +191,10 @@ def main():
                         bad = (rgb[..., 0] > .9) & (rgb[..., 2] > .9)
                         record = {'pipeline': plans[plan][0].name, 'samples': plans[plan][1], 'phase': phases[phase][0],
                                   'green': int(green.sum()), 'bad': int(bad.sum())}
-                        assert green.sum() > 1000 and not bad.any(), record
-                        assert green[:, :160].sum() > 400 and green[:, 160:].sum() > 400, record
                         issues = [e for e in console._get_visible_log_snapshot(2000) if e['level'] in ('ERROR', 'FATAL', 'WARN', 'WARNING')]
                         assert not issues, issues
+                        assert green.sum() > 1000 and not bad.any(), record
+                        assert green[:, :160].sum() > 400 and green[:, 160:].sum() > 400, record
                         if phase == 0:
                             baseline = pixels
                         if phase == len(phases) - 1:

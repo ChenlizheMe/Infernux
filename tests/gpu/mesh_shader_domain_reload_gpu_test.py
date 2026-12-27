@@ -7,6 +7,7 @@ import tempfile
 import time
 
 import numpy as np
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.core.assets import AssetManager
 from infernux.debug import DebugConsole
@@ -112,10 +113,7 @@ class TransitionFragment(shader.surface):
                 assert material.frag_shader_name == 'test/domain/fragment'
                 red = None if pixels is None else ((pixels[..., 0] > .8) & (pixels[..., 1] < .4) & (pixels[..., 2] < .4))
                 entries = diagnostics()
-                rejected = phase == 0 and not args.start_mesh or phase == 1 and args.start_mesh
                 owned = [entry for entry in entries if entry.get('diagnostic_owner')]
-                if (rejected and not owned) or (not rejected and (red.sum() <= 100 or entries)):
-                    return False
                 proof['phases'].append({'phase': phase, 'red_pixels': None if red is None else int(red.sum()),
                                         'diagnostics': entries[:8]})
                 assert not [entry for entry in entries if 'Vulkan Validation Error:' in entry['message']]
@@ -141,25 +139,32 @@ class TransitionFragment(shader.surface):
                         assert imported, imported.error
                     phase += 1
                     changed = frames
+                    game_frames.mark_changed()
                 else:
                     assert red.sum() > 100 and not entries, proof['phases'][-1]
                     proof['passed'] = True
                     print('PASS rejected shader source becomes Mesh without changing its GUID or shader ID', flush=True)
                     native.exit()
-                return True
+
+            game_frames = GameFrames(native, meshes=[obj])
 
             def after_draw():
                 nonlocal phase, frames, changed, ticket
                 try:
-                    frames += 1
                     assert time.monotonic() < deadline, proof['phases']
                     if AssetManager.refresh_pending():
+                        game_frames.mark_changed()
                         return
+                    rejected = phase == (1 if args.start_mesh else 0)
+                    if rejected:
+                        if not any(entry.get('diagnostic_owner') for entry in diagnostics()):
+                            return
+                    elif not game_frames.advance() and ticket is None:
+                        return
+                    frames += 1
                     if ticket is None and frames >= changed + 10:
                         world_id = SceneManager.instance()._current_runtime_world_id
                         if phase == 0 and not args.start_mesh:
-                            if not diagnostics():
-                                return
                             assert frontend._acquire_game_screen(world_id) is None
                             complete_phase(None)
                             return

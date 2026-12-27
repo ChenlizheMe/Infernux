@@ -18,28 +18,31 @@ def finish_transition(state):
 def playing_particle_world(state, width, height, pipeline):
     from infernux.engine.runtime_screen_ui import RuntimeScreenUISubmission
     # A complete World publication includes its immutable empty UI packet too.
+    previous = state.host._screen_ui_submission
     state.host._screen_ui_submission = RuntimeScreenUISubmission(state.host)
-    state.host.set_render_pipeline(pipeline)
-    assert state.manager.enter_play_mode()
-    finish_transition(state)
-    assert state.manager.is_playing
-    identities = tuple(state.native._runtime_world_ids)
-    assert len(identities) == 1
-    engine = state.host.get_native_engine()
-    # The viewport follows the Play clone, rather than the retained document.
-    engine._request_game_screen("particle_gpu_fixture", identities[0], width, height, required=True)
     try:
-        with _Infernux._RuntimeWorldScope(identities[0]):
-            runtime_scene = state.native.get_active_scene()
-            assert runtime_scene is not state.scene
-        yield runtime_scene
-    finally:
-        engine._release_game_screen("particle_gpu_fixture")
-        assert state.manager.exit_play_mode()
+        state.host.set_render_pipeline(pipeline)
+        assert state.manager.enter_play_mode()
         finish_transition(state)
-        assert state.manager.is_edit_mode
+        assert state.manager.is_playing
+        engine = state.host.get_native_engine()
+        try:
+            identities = tuple(state.native._runtime_world_ids)
+            assert len(identities) == 1
+            # The viewport follows the Play clone, not the retained document.
+            engine._request_game_screen("particle_gpu_fixture", identities[0], width, height, required=True)
+            with _Infernux._RuntimeWorldScope(identities[0]):
+                runtime_scene = state.native.get_active_scene()
+                assert runtime_scene is not state.scene
+            yield runtime_scene
+        finally:
+            engine._release_game_screen("particle_gpu_fixture")
+            assert state.manager.exit_play_mode()
+            finish_transition(state)
+            assert state.manager.is_edit_mode
+    finally:
         state.host.set_render_pipeline(None)
-        state.host._screen_ui_submission = None
+        state.host._screen_ui_submission = previous
 
 
 def particle_callback(state):

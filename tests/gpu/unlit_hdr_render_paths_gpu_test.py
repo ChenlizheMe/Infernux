@@ -8,9 +8,10 @@ import numpy as np
 import infernux as inx
 from infernux.core.asset_ref import RenderEffectRef
 from infernux.core.assets import AssetManager
-from renderer_fixture import GameFrames
+from renderer_fixture import GameFrames, TemporalReadback
 from infernux.lib import ConsolePanel, InxMaterial, RenderPipelineCallback, SceneManager, Vector3
 from infernux.renderstack import DefaultDeferredPipeline, DefaultForwardPipeline, DefaultForwardPlusPipeline
+from infernux.renderstack.forward_parameters import MSAASamples
 from infernux.renderstack.render_effect import RenderEffect
 from infernux.renderstack.render_effect_asset import EffectAssetReference, RenderEffectAsset
 
@@ -69,6 +70,7 @@ def main():
         native = frontend.get_native_engine()
         console = ConsolePanel()
         host = StackHost()
+        readback = None
         failures = []
         complete = False
         try:
@@ -88,7 +90,7 @@ def main():
                 scene.destroy_game_object(obj)
             camera = scene.create_game_object('HDR Camera')
             camera.transform.position = Vector3(0, 0, -4)
-            camera.add_component('Camera')
+            view = camera.add_component('Camera')
             obj = scene.create_game_object('HDR Quad')
             obj.transform.local_scale = Vector3(20, 20, 1)
             renderer = obj.add_component('MeshRenderer')
@@ -98,28 +100,31 @@ def main():
             renderer.set_material(0, material)
             plan = phase = frame = changed = 0
             ticket = baseline = None
-            game_frames = GameFrames(native)
 
             def switch_pipeline():
                 base, samples = plans[plan]
                 pipeline = base()
                 pipeline.shadow_resolution = 256
                 if base is not DefaultDeferredPipeline:
-                    pipeline.msaa_samples = samples
+                    pipeline.msaa_samples = MSAASamples(samples)
                 host.stack._pipeline = pipeline
                 host.stack.invalidate_graph()
 
             switch_pipeline()
             frontend.set_render_pipeline(host)
-            native.set_game_camera_enabled(True)
+            readback = TemporalReadback(native, 'test/hdr_parity', 160, 120)
+            game_frames = GameFrames(native, meshes=[obj])
 
             def after_draw():
                 nonlocal plan, phase, frame, changed, ticket, baseline, complete
                 try:
-                    if not game_frames.advance():
-                        return
-                    frame += 1
+                    if game_frames.advance():
+                        frame += 1
                     if ticket is None and frame >= changed + 10:
+                        if getattr(host.stack._pipeline, 'temporal_aa', False):
+                            if not readback.ready([view]):
+                                return
+                            assert native.renderer_frame_snapshot['game_valid_temporal_history_count'] > 0
                         ticket = frontend.request_render_target_readback(True)
                     elif ticket is not None and ticket.done:
                         pixels = ticket.result_numpy().copy().astype(np.float32)
@@ -153,7 +158,9 @@ def main():
                         if phases[phase] not in ('baseline', 'restored'):
                             host.stack.add_effect_slot(phases[phase], RenderEffectRef(effect=scale))
                         host.stack.invalidate_graph()
+                        readback.resume()
                         changed = frame
+                        game_frames.mark_changed()
                         ticket = None
                     if frame > 600:
                         raise AssertionError('HDR render-path parity audit timed out')
@@ -167,6 +174,8 @@ def main():
                 raise failures[0]
             assert complete
         finally:
+            if readback is not None:
+                readback.release()
             frontend.set_render_pipeline(None)
             host.stack.on_destroy()
             native.cleanup()

@@ -133,6 +133,7 @@ with tempfile.TemporaryDirectory(prefix='infernux-exact-lit-surface-') as folder
                         obj.transform.euler_angles=Vector3(0,0,0)
                         material.set_texture_guid('normal_map','')
                     changed=frame;ticket=None
+                    game_frames.mark_changed()
                 if frame>160:raise AssertionError('Lit normal mapping GPU audit did not finish')
             except BaseException as exc:failures.append(exc);native.exit()
         native.set_post_draw_callback(after_draw);native.set_play_mode_rendering(True);native.run()

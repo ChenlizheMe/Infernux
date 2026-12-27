@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
+from renderer_fixture import GameFrames
 import infernux as inx
 from infernux.lib import ConsolePanel, SceneManager, Vector3
 from infernux.rendergraph import RenderGraph
@@ -96,9 +97,20 @@ def main():
             changed = 0
             ticket = None
 
+            game_frames = GameFrames(native)
+
             def after_draw():
                 nonlocal completed, frame, changed, ticket
                 try:
+                    # Invalid graphs must leave the previous image intact. Wait
+                    # for executor rejection, never for a new image in phase 1.
+                    fresh = game_frames.advance()
+                    if pipeline.phase == 1:
+                        if not any("unknown color target 'missing-color'" in row["message"]
+                                   for row in console._get_visible_log_snapshot(2000)):
+                            return
+                    elif not fresh and ticket is None:
+                        return
                     frame += 1
                     if ticket is None and frame >= changed + 8:
                         ticket = frontend.request_render_target_readback(True)
@@ -119,6 +131,7 @@ def main():
                             return
                         pipeline.phase += 1
                         changed = frame
+                        game_frames.mark_changed()
                         ticket = None
                     if frame > 100:
                         raise AssertionError("Graph publication GPU audit timed out")
