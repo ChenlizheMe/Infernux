@@ -22,12 +22,20 @@ VulkanGraphicsQueue::~VulkanGraphicsQueue()
     Destroy();
 }
 
+void VulkanGraphicsQueue::Slot::ReleaseCompleted() noexcept
+{
+    if (receipt)
+        receipt->Resolve(true);
+    receipt.reset();
+    retained.reset();
+}
+
 bool VulkanGraphicsQueue::Initialize()
 {
     if (!m_context.Device().IsValid())
         return false;
     if (std::all_of(m_slots.begin(), m_slots.end(), [](const Slot &slot) {
-            return slot.commandPool != VK_NULL_HANDLE && slot.fence != VK_NULL_HANDLE;
+            return slot.commands != VK_NULL_HANDLE && slot.fence != VK_NULL_HANDLE;
         }))
         return true;
 
@@ -56,7 +64,15 @@ bool VulkanGraphicsQueue::Initialize()
                 return false;
             }
         }
-        slot.inFlight = false;
+        VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocate.commandPool = slot.commandPool;
+        allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocate.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(device, &allocate, &slot.commands) != VK_SUCCESS) {
+            INXLOG_ERROR("Vulkan backend could not allocate a graphics recording command buffer");
+            Destroy();
+            return false;
+        }
     }
     return true;
 }
@@ -75,14 +91,16 @@ void VulkanGraphicsQueue::Destroy() noexcept
         if (slot.commandPool != VK_NULL_HANDLE) {
             vkDestroyCommandPool(device, slot.commandPool, nullptr);
             slot.commandPool = VK_NULL_HANDLE;
+            slot.commands = VK_NULL_HANDLE;
         }
-        slot.inFlight = false;
+        slot.ReleaseCompleted();
+        slot.ticket = {};
     }
 }
 
 bool VulkanGraphicsQueue::WaitSlot(Slot &slot)
 {
-    if (!slot.inFlight)
+    if (!slot.ticket.IsValid())
         return true;
 
     VkDevice device = m_context.Device().GetDevice();
@@ -91,17 +109,16 @@ bool VulkanGraphicsQueue::WaitSlot(Slot &slot)
         INXLOG_ERROR("Vulkan backend graphics frame slot did not complete");
         return false;
     }
-    slot.inFlight = false;
-    vkResetCommandPool(device, slot.commandPool, 0);
-    return vkResetFences(device, 1, &slot.fence) == VK_SUCCESS;
+    m_context.Queues().MarkCompleted(slot.ticket);
+    slot.ReleaseCompleted();
+    slot.ticket = {};
+    return true;
 }
 
 rhi::SubmissionTicket VulkanGraphicsQueue::Submit(const rhi::Backend::GraphicsRecorder &record,
                                                   std::shared_ptr<void> retained,
                                                   std::shared_ptr<rhi::WorkCompletionReceipt> receipt)
 {
-    (void)retained;
-    (void)receipt;
     if (!record || !Initialize())
         return {};
 
@@ -115,15 +132,9 @@ rhi::SubmissionTicket VulkanGraphicsQueue::Submit(const rhi::Backend::GraphicsRe
     if (vkResetFences(device, 1, &slot.fence) != VK_SUCCESS)
         return {};
 
-    VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    allocate.commandPool = slot.commandPool;
-    allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    allocate.commandBufferCount = 1;
-    VkCommandBuffer commands = VK_NULL_HANDLE;
-    if (vkAllocateCommandBuffers(device, &allocate, &commands) != VK_SUCCESS) {
-        INXLOG_ERROR("Vulkan backend could not allocate a graphics recording command buffer");
+    const VkCommandBuffer commands = slot.commands;
+    if (vkResetCommandBuffer(commands, 0) != VK_SUCCESS)
         return {};
-    }
 
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -152,7 +163,11 @@ rhi::SubmissionTicket VulkanGraphicsQueue::Submit(const rhi::Backend::GraphicsRe
         INXLOG_ERROR("Vulkan backend could not submit the graphics recording");
         return {};
     }
-    slot.inFlight = true;
+    slot.ticket = ticket;
+    slot.retained = std::move(retained);
+    if (receipt)
+        receipt->submission = ticket;
+    slot.receipt = std::move(receipt);
     return ticket;
 }
 
@@ -161,8 +176,14 @@ bool VulkanGraphicsQueue::Wait(rhi::SubmissionTicket ticket, uint64_t timeoutNan
     if (!ticket.IsValid())
         return false;
     const bool complete = m_context.Queues().WaitWorkCompletion(ticket, timeoutNanoseconds);
-    if (complete)
+    if (complete) {
         m_context.Queues().MarkCompleted(ticket);
+        // Timeline completion releases the submission's dependencies. Slot
+        // reuse still has to observe the fence before resetting it.
+        for (auto &slot : m_slots)
+            if (slot.ticket.IsValid() && slot.ticket.queue == ticket.queue && slot.ticket.serial <= ticket.serial)
+                slot.ReleaseCompleted();
+    }
     return complete;
 }
 

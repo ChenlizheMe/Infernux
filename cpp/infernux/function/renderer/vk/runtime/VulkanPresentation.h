@@ -32,6 +32,7 @@ class VulkanPresentation final : public rhi::Presentation
 
     VulkanBackendContext &m_context;
     VkCommandPool m_commandPool = VK_NULL_HANDLE;
+    VkCommandBuffer m_commands = VK_NULL_HANDLE;
     VkFence m_fence = VK_NULL_HANDLE;
 };
 

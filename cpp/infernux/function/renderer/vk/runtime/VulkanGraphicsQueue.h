@@ -40,7 +40,12 @@ class VulkanGraphicsQueue final
     {
         VkCommandPool commandPool = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
-        bool inFlight = false;
+        VkCommandBuffer commands = VK_NULL_HANDLE;
+        rhi::SubmissionTicket ticket;
+        std::shared_ptr<void> retained;
+        std::shared_ptr<rhi::WorkCompletionReceipt> receipt;
+
+        void ReleaseCompleted() noexcept;
     };
 
     [[nodiscard]] bool WaitSlot(Slot &slot);

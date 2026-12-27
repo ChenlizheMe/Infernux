@@ -204,6 +204,19 @@ void Run()
         Require(backend->IsSubmissionCompleted(graphicsTicket),
                 "neutral graphics recording is not complete after waiting");
 
+        // Force reuse of every native recording slot. Submission must keep the
+        // dependencies alive until the accepted ticket completes.
+        for (uint32_t i = 0; i < 8; ++i) {
+            auto resource = std::make_shared<uint32_t>(i);
+            std::weak_ptr<uint32_t> lease = resource;
+            auto receipt = std::make_shared<rhi::WorkCompletionReceipt>();
+            const auto work = backend->SubmitGraphics([](const rhi::CommandEncoder &) {}, std::move(resource), receipt);
+            Require(work.IsValid() && receipt->submission == work, "graphics receipt lost its accepted ticket");
+            Require(!lease.expired() && !receipt->IsSettled(), "graphics resources released before completion");
+            Require(backend->WaitSubmission(work, std::numeric_limits<uint64_t>::max()), "graphics slot wait failed");
+            Require(receipt->Succeeded() && lease.expired(), "graphics completion did not release the submission");
+        }
+
         RenderGraphDescription clearGraph;
         auto &graphOutput = clearGraph.textures.emplace_back();
         graphOutput.name = "output";

@@ -8,7 +8,7 @@
 
 #include <function/renderer/rhi/RhiRenderTexture.h>
 
-#include <core/log/InxLog.h>\n\n#include <cstdio>
+#include <core/log/InxLog.h>
 
 #include <algorithm>
 
@@ -40,6 +40,15 @@ bool VulkanPresentation::CreateCommandResources()
     poolInfo.queueFamilyIndex = *indices.graphicsFamily;
     if (vkCreateCommandPool(device, &poolInfo, nullptr, &m_commandPool) != VK_SUCCESS)
         return false;
+    VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    allocate.commandPool = m_commandPool;
+    allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocate.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(device, &allocate, &m_commands) != VK_SUCCESS) {
+        DestroyCommandResources();
+        return false;
+    }
+
     VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
     if (vkCreateFence(device, &fenceInfo, nullptr, &m_fence) != VK_SUCCESS) {
@@ -61,6 +70,7 @@ void VulkanPresentation::DestroyCommandResources() noexcept
     if (m_commandPool != VK_NULL_HANDLE) {
         vkDestroyCommandPool(device, m_commandPool, nullptr);
         m_commandPool = VK_NULL_HANDLE;
+        m_commands = VK_NULL_HANDLE;
     }
 }
 
@@ -132,12 +142,8 @@ bool VulkanPresentation::Present(const std::shared_ptr<rhi::RenderTexture> &sour
     if (vkResetFences(device, 1, &m_fence) != VK_SUCCESS)
         return false;
 
-    VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    allocate.commandPool = m_commandPool;
-    allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    allocate.commandBufferCount = 1;
-    VkCommandBuffer commands = VK_NULL_HANDLE;
-    if (vkAllocateCommandBuffers(device, &allocate, &commands) != VK_SUCCESS)
+    const VkCommandBuffer commands = m_commands;
+    if (vkResetCommandBuffer(commands, 0) != VK_SUCCESS)
         return false;
 
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -212,8 +218,6 @@ bool VulkanPresentation::Present(const std::shared_ptr<rhi::RenderTexture> &sour
         return false;
 
     const VkResult waited = vkWaitForFences(device, 1, &m_fence, VK_TRUE, UINT64_MAX);
-    vkResetFences(device, 1, &m_fence);
-    vkResetCommandPool(device, m_commandPool, 0);
     if (waited != VK_SUCCESS)
         return false;
     const auto presented = m_context.Presentation().Present(m_context.Queues(), imageIndex, false);
