@@ -561,10 +561,9 @@ GpuResidencySnapshot InxRenderer::GetGpuResidencySnapshot() const
     // A bounded drain (or a nonblocking explicit Tick) may return with
     // the previous scene's frame, or its descriptor retirements, in flight.
     const auto &manager = SceneManager::Instance();
-    snapshot.emptyWorldDrainPending =
-        manager.GetSceneCount() == 0 && !manager.IsRuntimeWorldManagementActive() &&
-        (m_pendingEmptyWorldDrain || m_vkCore->GetRetirementQueue().PendingCount() != 0 ||
-         snapshot.retiredMaterialDescriptorSetCount != 0);
+    snapshot.emptyWorldDrainPending = manager.GetSceneCount() == 0 && !manager.IsRuntimeWorldManagementActive() &&
+                                      (m_pendingEmptyWorldDrain || m_vkCore->GetRetirementQueue().PendingCount() != 0 ||
+                                       snapshot.retiredMaterialDescriptorSetCount != 0);
     snapshot.materialDescriptorPoolCount = materialResidency.descriptorPoolCount;
     snapshot.materialPipelineCount = materialResidency.pipelineCount;
     snapshot.runtimeMeshEntryCount = m_vkCore->Residency().GetRuntimeMeshGpuEntryCount();

@@ -34,9 +34,8 @@ bool VulkanGraphicsQueue::Initialize()
 {
     if (!m_context.Device().IsValid())
         return false;
-    if (std::all_of(m_slots.begin(), m_slots.end(), [](const Slot &slot) {
-            return slot.commands != VK_NULL_HANDLE && slot.fence != VK_NULL_HANDLE;
-        }))
+    if (std::all_of(m_slots.begin(), m_slots.end(),
+                    [](const Slot &slot) { return slot.commands != VK_NULL_HANDLE && slot.fence != VK_NULL_HANDLE; }))
         return true;
 
     const auto &indices = m_context.Device().GetQueueIndices();
