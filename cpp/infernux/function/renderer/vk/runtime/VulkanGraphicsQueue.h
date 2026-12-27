@@ -2,7 +2,7 @@
 
 #include <function/renderer/rhi/RhiBackend.h>
 
-#include "VkTypes.h"
+#include "VulkanCommandSlot.h"
 
 #include <memory>
 #include <vector>
@@ -38,9 +38,7 @@ class VulkanGraphicsQueue final
   private:
     struct Slot
     {
-        VkCommandPool commandPool = VK_NULL_HANDLE;
-        VkFence fence = VK_NULL_HANDLE;
-        VkCommandBuffer commands = VK_NULL_HANDLE;
+        VulkanCommandSlot recording;
         rhi::SubmissionTicket ticket;
         std::shared_ptr<void> retained;
         std::shared_ptr<rhi::WorkCompletionReceipt> receipt;

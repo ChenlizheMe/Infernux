@@ -22,56 +22,18 @@ VulkanPresentation::VulkanPresentation(VulkanBackendContext &context) : m_contex
 
 VulkanPresentation::~VulkanPresentation()
 {
-    DestroyCommandResources();
+    if (m_context.Device().IsValid())
+        m_recording.Destroy(m_context.Device().GetDevice());
 }
 
 bool VulkanPresentation::CreateCommandResources()
 {
-    if (m_commandPool != VK_NULL_HANDLE && m_fence != VK_NULL_HANDLE)
+    if (m_recording.Ready())
         return true;
     if (!m_context.Device().IsValid())
         return false;
     const auto &indices = m_context.Device().GetQueueIndices();
-    if (!indices.graphicsFamily.has_value())
-        return false;
-    VkDevice device = m_context.Device().GetDevice();
-    VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-    poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    poolInfo.queueFamilyIndex = *indices.graphicsFamily;
-    if (vkCreateCommandPool(device, &poolInfo, nullptr, &m_commandPool) != VK_SUCCESS)
-        return false;
-    VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    allocate.commandPool = m_commandPool;
-    allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    allocate.commandBufferCount = 1;
-    if (vkAllocateCommandBuffers(device, &allocate, &m_commands) != VK_SUCCESS) {
-        DestroyCommandResources();
-        return false;
-    }
-
-    VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-    if (vkCreateFence(device, &fenceInfo, nullptr, &m_fence) != VK_SUCCESS) {
-        DestroyCommandResources();
-        return false;
-    }
-    return true;
-}
-
-void VulkanPresentation::DestroyCommandResources() noexcept
-{
-    if (!m_context.Device().IsValid())
-        return;
-    VkDevice device = m_context.Device().GetDevice();
-    if (m_fence != VK_NULL_HANDLE) {
-        vkDestroyFence(device, m_fence, nullptr);
-        m_fence = VK_NULL_HANDLE;
-    }
-    if (m_commandPool != VK_NULL_HANDLE) {
-        vkDestroyCommandPool(device, m_commandPool, nullptr);
-        m_commandPool = VK_NULL_HANDLE;
-        m_commands = VK_NULL_HANDLE;
-    }
+    return indices.graphicsFamily && m_recording.Initialize(m_context.Device().GetDevice(), *indices.graphicsFamily);
 }
 
 bool VulkanPresentation::EnsureSwapchain()
@@ -139,16 +101,8 @@ bool VulkanPresentation::Present(const std::shared_ptr<rhi::RenderTexture> &sour
     }
 
     VkDevice device = m_context.Device().GetDevice();
-    if (vkResetFences(device, 1, &m_fence) != VK_SUCCESS)
-        return false;
-
-    const VkCommandBuffer commands = m_commands;
-    if (vkResetCommandBuffer(commands, 0) != VK_SUCCESS)
-        return false;
-
-    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(commands, &begin) != VK_SUCCESS)
+    const auto commands = m_recording.Begin();
+    if (!commands)
         return false;
 
     const VkImage sourceImage = m_context.Device().GetRhiDevice().Resolve(generation->color->GetTexture());
@@ -200,7 +154,7 @@ bool VulkanPresentation::Present(const std::shared_ptr<rhi::RenderTexture> &sour
     vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr,
                          0, nullptr, 1, &presentBarrier);
 
-    if (vkEndCommandBuffer(commands) != VK_SUCCESS)
+    if (!m_recording.End(device))
         return false;
 
     const VkSemaphore imageAvailable = m_context.Presentation().GetImageAvailableSemaphore(0);
@@ -214,11 +168,10 @@ bool VulkanPresentation::Present(const std::shared_ptr<rhi::RenderTexture> &sour
     submit.pCommandBuffers = &commands;
     submit.signalSemaphoreCount = 1;
     submit.pSignalSemaphores = &renderFinished;
-    if (vkQueueSubmit(m_context.Device().GetGraphicsQueue(), 1, &submit, m_fence) != VK_SUCCESS)
+    if (vkQueueSubmit(m_context.Device().GetGraphicsQueue(), 1, &submit, m_recording.Fence()) != VK_SUCCESS)
         return false;
 
-    const VkResult waited = vkWaitForFences(device, 1, &m_fence, VK_TRUE, UINT64_MAX);
-    if (waited != VK_SUCCESS)
+    if (!m_recording.Wait(device))
         return false;
     const auto presented = m_context.Presentation().Present(m_context.Queues(), imageIndex, false);
     return presented == SwapchainResult::Success;

@@ -2,7 +2,7 @@
 
 #include <function/renderer/rhi/RhiPresentation.h>
 
-#include "VkTypes.h"
+#include "VulkanCommandSlot.h"
 
 namespace infernux::vk
 {
@@ -28,12 +28,9 @@ class VulkanPresentation final : public rhi::Presentation
   private:
     [[nodiscard]] bool EnsureSwapchain();
     [[nodiscard]] bool CreateCommandResources();
-    void DestroyCommandResources() noexcept;
 
     VulkanBackendContext &m_context;
-    VkCommandPool m_commandPool = VK_NULL_HANDLE;
-    VkCommandBuffer m_commands = VK_NULL_HANDLE;
-    VkFence m_fence = VK_NULL_HANDLE;
+    VulkanCommandSlot m_recording;
 };
 
 } // namespace infernux::vk
