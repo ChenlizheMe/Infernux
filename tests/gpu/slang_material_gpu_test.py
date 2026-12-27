@@ -162,12 +162,16 @@ class Fill(shader.fullscreen):
             ticket = baseline = baseline_retirements = None
 
             game_frames = GameFrames(native, meshes=meshes)
+            initial_draw = native.renderer_frame_snapshot["game_render_graph_execution_count"]
 
             def after_draw():
                 nonlocal frame, changed, phase, ticket, baseline, baseline_retirements, completed
                 try:
                     if game_frames.advance():
                         frame += 1
+                    if phase == 0 and ticket is None:
+                        draws = native.renderer_frame_snapshot["game_render_graph_execution_count"] - initial_draw
+                        assert draws <= 80, ("Initial mesh uploads did not become drawable", draws, game_frames.uploads)
                     AssetManager.flush_pending_gpu_texture_reloads()
                     if ticket is None and frame >= changed + 10:
                         ticket = frontend.request_render_target_readback(True)

@@ -52,6 +52,8 @@ def test_registered_document_image_preserves_source_pixels(tmp_path):
 
             class Illustration(InxGUIRenderable):
                 def on_render(self, ctx):
+                    global frames
+                    frames += 1
                     visible = ctx.begin_window('Document pixels###document_probe', True, 0)
                     try:
                         texture_id, width, height = native.query_or_schedule_texture_preview(
@@ -73,8 +75,6 @@ def test_registered_document_image_preserves_source_pixels(tmp_path):
             native.register_gui_renderable('document_probe', panel)
 
             def after_draw():
-                global frames
-                frames += 1
                 tasks = [item for item in native.preview_task_snapshots if item['resource_key'] == key]
                 if tasks and tasks[0]['texture_id'] and tasks[0]['imgui_draw_command_count']:
                     records.append(tasks[0])

@@ -1,5 +1,9 @@
 """Authored custom UI draws publish new intrinsic sizes to native GUI frames."""
+from time import monotonic
+
 import pytest
+
+from tests.gpu.renderer_fixture import run_render_frames
 
 
 @pytest.mark.parametrize("initial_samples", [1, 4])
@@ -48,8 +52,13 @@ def test_custom_text_edit_matches_native_font_draw_and_hitbox(engine, scene, mon
     frames = 0
 
     def after_draw():
-        nonlocal frames
+        nonlocal frames, last_draw
         try:
+            draw = engine.renderer_frame_snapshot["game_render_graph_execution_count"]
+            assert monotonic() < deadline, (frames, draw)
+            if not draw or draw == last_draw:
+                return
+            last_draw = draw
             frames += 1
             assert frames <= 4
             # Pipeline MSAA changes replace the native UI renderer. Borrow the
@@ -75,13 +84,12 @@ def test_custom_text_edit_matches_native_font_draw_and_hitbox(engine, scene, mon
         engine.resize_game_render_target(256, 128)
         engine.set_game_camera_enabled(True)
         engine.set_render_pipeline(RuntimeScreenUIRenderPipeline(submission, RenderStackPipeline()))
-        engine.set_post_draw_callback(after_draw)
-        engine.run()
-        assert not errors, repr(errors)
+        last_draw = engine.renderer_frame_snapshot["game_render_graph_execution_count"]
+        deadline = monotonic() + 30
+        run_render_frames(engine, after_draw, errors)
         assert frames == 3
     finally:
         dispatch.register_ui_renderer("UIButton", "runtime", original_custom)
-        engine.set_post_draw_callback(None)
         engine.set_render_pipeline(None)
         engine.set_game_camera_enabled(False)
         # The session renderer outlives this disposable Scene. Retire its

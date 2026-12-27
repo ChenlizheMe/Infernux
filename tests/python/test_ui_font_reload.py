@@ -294,7 +294,7 @@ def test_live_gui_releases_changed_fonts_after_submitted_frames(font_assets, eng
     widths = [renderer.measure_text(SAMPLE, 24, 0, str(FONTS / name))[0] for name in names]
     assert abs(widths[0]-widths[1]) > 5
     samples, errors = [], []
-    phase, frames = 0, 0
+    phase, sample_start = 0, 0
 
     class Panel(InxGUIRenderable):
         def on_render(self, ctx):
@@ -312,17 +312,19 @@ def test_live_gui_releases_changed_fonts_after_submitted_frames(font_assets, eng
     pipeline = RenderStackPipeline()
 
     def after_draw():
-        nonlocal phase, frames
+        nonlocal phase, sample_start
         try:
-            frames += 1
-            assert frames < 100, "GUI did not publish the requested font frames"
-            if not samples or frames % 2:
+            # A host callback without a GUI draw still has the last width.
+            # Require two real draws of each revision before replacing it.
+            assert len(samples) < 100 and time.monotonic() < deadline, (phase, len(samples))
+            if len(samples) < sample_start + 2:
                 return
             assert samples[-1] == pytest.approx(widths[phase % 2], abs=.01)
             if phase == 8:
                 engine.exit()
                 return
             phase += 1
+            sample_start = len(samples)
             shutil.copyfile(FONTS / names[phase % 2], path)
             assert AssetManager.reimport_asset(str(path), database=database)
         except BaseException as error:
@@ -332,10 +334,11 @@ def test_live_gui_releases_changed_fonts_after_submitted_frames(font_assets, eng
     try:
         engine.set_render_pipeline(pipeline)
         engine.register_gui_renderable("font-reload-test", panel, 0)
+        deadline = time.monotonic() + 30
         engine.set_post_draw_callback(after_draw)
         engine.run()
         assert not errors, repr(errors)
-        assert phase == 8 and len(samples) >= 9
+        assert phase == 8 and len(samples) >= 18
     finally:
         engine.set_post_draw_callback(None)
         engine.unregister_gui_renderable("font-reload-test")
