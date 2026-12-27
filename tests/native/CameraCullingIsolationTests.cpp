@@ -366,6 +366,50 @@ static void TestEffectiveProjectionShadowCoverage(SceneManager &manager)
     manager.UnloadAllScenes();
 }
 
+static void TestRecycledMaterialPublications(SceneManager &manager, bool borrowBeforeMove)
+{
+    auto &bridge = SceneRenderBridge::Instance();
+    auto *scene = manager.CreateScene("RecycledMaterial");
+    auto *camera = scene->CreateGameObject("Camera")->AddComponent<Camera>();
+    auto *object = scene->CreateGameObject("Cube");
+    auto *renderer = object->AddComponent<MeshRenderer>();
+    renderer->SetSharedPrimitiveMesh(PrimitiveMeshes::GetCubeVertices(), PrimitiveMeshes::GetCubeIndices(), "Cube");
+    auto material = std::make_shared<InxMaterial>("Scale");
+    renderer->SetMaterial(0, material);
+    const auto capture = [&] {
+        bridge.PrepareFrame(false);
+        auto frame = bridge.AcquirePreparedFrameForCamera(camera->GetComponentID());
+        assert(frame && frame->DrawCalls().drawCalls.size() == 1);
+        return frame;
+    };
+
+    material->SetFloat("scale", 2.0f);
+    auto original = capture();
+    material->SetFloat("scale", 1.0f);
+    auto current = capture();
+    const auto revision = current->MeshMaterialRevision();
+    assert(original->DrawCalls().drawCalls.front().material->GetFloat("scale") == 2.0f);
+    assert(current->DrawCalls().drawCalls.front().material->GetFloat("scale") == 1.0f);
+    original.reset();
+    if (borrowBeforeMove) {
+        // Publish the stale slot as a view of the current geometry, then
+        // retire the view so that its own storage is eligible for the move.
+        const auto view = capture();
+        assert(&view->DrawCalls() == &current->DrawCalls());
+        assert(view->MeshMaterialRevision() == revision);
+        capture();
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (i % 3 == 0)
+            object->GetTransform()->SetPosition({float(i + 1), 0, 5});
+        const auto frame = capture();
+        assert(frame->MeshMaterialRevision() == revision);
+        assert(frame->DrawCalls().drawCalls.front().material->GetFloat("scale") == 1.0f);
+        assert(frame->DrawCalls().drawCalls.front().material == current->DrawCalls().drawCalls.front().material);
+    }
+    manager.UnloadAllScenes();
+}
+
 static void TestRetiredCameraMaterials(SceneManager &manager)
 {
     auto &bridge = SceneRenderBridge::Instance();
@@ -507,6 +551,8 @@ int main()
     viewBridge.SetEditorViewedWorld(manager.AuthoringWorld().id);
     assert(viewBridge.GetEditorViewedWorld() == &manager.AuthoringWorld());
     TestRetiredCameraMaterials(manager);
+    TestRecycledMaterialPublications(manager, false);
+    TestRecycledMaterialPublications(manager, true);
 
     Scene *scene = manager.CreateScene("IndependentCameraCulling");
     auto createCube = [scene](const char *name, const glm::vec3 &position) {

@@ -430,7 +430,8 @@ size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication
         frame.m_structuralRevision = currentVersion;
         frame.m_transformRevision = transformRevision;
         frame.m_contentRevision = m_contentPublicationRevision;
-        frame.m_meshMaterialRevision = m_meshMaterialPublicationRevision;
+        // MeshMaterialRevision() follows the borrowed owner. Leave the local
+        // revision attached to this slot's own draw records until reuse.
         frame.m_sourceContentRevision = contentRevision;
         frame.m_sourceMeshMaterialRevision = meshMaterialSourceRevision;
         frame.m_poseRevision = m_poseRevision;
@@ -449,6 +450,7 @@ size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication
                 frame.m_drawCalls.drawCalls.size() == borrowedGeometry->DrawCalls().drawCalls.size() &&
                 frame.m_ownedSourceContentRevision == borrowedGeometry->m_sourceContentRevision &&
                 frame.m_ownedSourceMeshMaterialRevision == borrowedGeometry->m_sourceMeshMaterialRevision &&
+                frame.m_meshMaterialRevision == borrowedGeometry->MeshMaterialRevision() &&
                 frame.m_ownedPoseBindingRevision == borrowedGeometry->PoseBindingRevision();
             if (canReuseOwnedStorage) {
                 frame.m_surfaceRecords = borrowedGeometry->SurfaceRecords();
@@ -465,6 +467,7 @@ size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication
                 frame.m_proxies = borrowedGeometry->Proxies();
                 frame.m_drawCalls = borrowedGeometry->DrawCalls();
                 frame.m_surfaceRecords = borrowedGeometry->SurfaceRecords();
+                frame.m_meshMaterialRevision = borrowedGeometry->MeshMaterialRevision();
                 frame.m_meshBufferIdentity = borrowedGeometry->MeshBufferIdentity();
                 frame.m_hasForcedBufferUpdate = borrowedGeometry->HasForcedBufferUpdate();
                 frame.m_hasUniformDevicePose = borrowedGeometry->HasUniformDevicePose();
@@ -501,10 +504,15 @@ size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication
         SortRenderables(frame);
         RebuildDrawCalls(frame, publication);
     }
+    // A numeric material edit can publish new immutable draw data without
+    // changing the renderer's slots. The latest publication can be current
+    // while a recycled frame still holds an older material for the same slot.
+    const bool currentDrawPublication = frame.m_meshMaterialRevision == m_meshMaterialPublicationRevision;
     bool skipMaterialRescan =
-        unchangedContentAndTransforms ||
-        (fastPath && !m_hasPrivateInlineMeshes && meshMaterialSourceRevision == m_sourceMeshMaterialRevision &&
-         meshMaterialSourceRevision == frame.m_sourceMeshMaterialRevision);
+        currentDrawPublication &&
+        (unchangedContentAndTransforms ||
+         (fastPath && !m_hasPrivateInlineMeshes && meshMaterialSourceRevision == m_sourceMeshMaterialRevision &&
+          meshMaterialSourceRevision == frame.m_sourceMeshMaterialRevision));
     if (skipMaterialRescan) {
         for (const auto &mat : m_cachedUniqueMaterials) {
             auto prev = m_lastMaterialPublications.find(mat.get());
@@ -550,7 +558,7 @@ size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication
         m_surfaceRecords = CaptureSurfaceRecords(frame.m_drawCalls, m_surfaceRecords);
         m_surfaceStructureRevision = currentVersion;
     }
-    if (!fastPath || meshMaterialChanged || frame.m_meshBufferIdentity == 0) {
+    if (!fastPath || !currentDrawPublication || meshMaterialChanged || frame.m_meshBufferIdentity == 0) {
         uint64_t identity = 1469598103934665603ULL;
         bool forcedUpdate = false;
         auto mix = [&](uint64_t value) {
