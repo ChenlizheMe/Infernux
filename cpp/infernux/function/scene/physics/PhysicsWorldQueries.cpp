@@ -871,15 +871,17 @@ PhysicsWorld::CollectCpuPoseReads(const std::vector<Transform *> &requested, boo
         return {};
     std::vector<std::pair<Transform *, Rigidbody *>> physical;
     std::unordered_map<Transform *, uint8_t> visited;
+    visited.reserve(requested.size());
     std::unordered_set<Rigidbody *> selectedBodies;
     auto &physics = PhysicsECSStore::Instance();
     const auto collect = [&](auto &&self, Transform *transform, bool world) -> void {
         if (!transform)
             return;
         const uint8_t bit = world ? 2u : 1u;
-        if (visited[transform] & bit)
+        auto &visits = visited[transform];
+        if (visits & bit)
             return;
-        visited[transform] |= bit;
+        visits |= bit;
         auto *object = transform->GetGameObject();
         if (!object || object->IsDestroying())
             return;
@@ -887,16 +889,26 @@ PhysicsWorld::CollectCpuPoseReads(const std::vector<Transform *> &requested, boo
         // override; ordinary stored local TRS must respect disabled/static
         // nearest-actor barriers instead of querying every higher ancestor.
         const auto handle = transform->GetECSHandle();
-        if (world || (transforms.IsFrameCacheActiveFor(handle) && transforms.HasFrameCacheWorldPoseOverride(handle)))
-            if (auto *parent = object->GetParent())
-                self(self, parent->GetTransform(), true);
+        const bool needsParent =
+            world || (transforms.IsFrameCacheActiveFor(handle) && transforms.HasFrameCacheWorldPoseOverride(handle));
+        auto *parentObject = object->GetParent();
+        if (needsParent && parentObject)
+            self(self, parentObject->GetTransform(), true);
         auto actorHandle = physics.FindActor(object);
-        while (object && !physics.IsValid(actorHandle)) {
-            object = object->GetParent();
-            actorHandle = physics.FindActor(object);
+        // A world read has already collected every ancestor dependency, including
+        // the nearest inherited actor. Walking that chain from each child again
+        // makes deep presentation hierarchies quadratic. Local reads still need
+        // their nearest-actor barrier, as do skipped parents during teardown.
+        if (!physics.IsValid(actorHandle)) {
+            if (needsParent && parentObject && !parentObject->IsDestroying() && parentObject->GetTransform())
+                return;
+            do {
+                object = object->GetParent();
+                if (!object)
+                    return;
+                actorHandle = physics.FindActor(object);
+            } while (!physics.IsValid(actorHandle));
         }
-        if (!physics.IsValid(actorHandle))
-            return;
         const auto &actor = physics.GetActor(actorHandle);
         auto *body = actor.rigidbody;
         const auto *entry = FindBodyRegistration(actor.bodyId);

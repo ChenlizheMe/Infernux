@@ -407,6 +407,41 @@ static void TestRecycledMaterialPublications(SceneManager &manager, bool borrowB
         assert(frame->DrawCalls().drawCalls.front().material->GetFloat("scale") == 1.0f);
         assert(frame->DrawCalls().drawCalls.front().material == current->DrawCalls().drawCalls.front().material);
     }
+    // Simulate a shared animated material alongside a static one. The same
+    // slot can be several edits behind and the original frame is still live.
+    auto *sibling = scene->CreateGameObject("Sibling")->AddComponent<MeshRenderer>();
+    auto *other = scene->CreateGameObject("Other")->AddComponent<MeshRenderer>();
+    for (auto *extra : {sibling, other})
+        extra->SetSharedPrimitiveMesh(PrimitiveMeshes::GetCubeVertices(), PrimitiveMeshes::GetCubeIndices(), "Cube");
+    const auto fixed = std::make_shared<InxMaterial>("Fixed");
+    fixed->SetFloat("scale", 100.0f);
+    sibling->SetMaterial(0, material);
+    other->SetMaterial(0, fixed);
+    for (int i = 0; i < 12; ++i) {
+        material->SetFloat("scale", float(i + 3));
+        if (i < 3 || (i >= 6 && i < 9))
+            renderer->SetParameter(0, "scale", float(i + 50));
+        else if (i == 3 || i == 9)
+            renderer->ClearParameters(0);
+        if (i == 6)
+            sibling->SetMaterial(0, fixed);
+        bridge.PrepareFrame(false);
+        const auto frame = bridge.AcquirePreparedFrameForCamera(camera->GetComponentID());
+        assert(frame && frame->Proxies().size() == 3 && frame->DrawCalls().drawCalls.size() == 3);
+        for (const auto &proxy : frame->Proxies()) {
+            const auto &draw = frame->DrawCalls().drawCalls[proxy.cache.drawCallStart];
+            const bool animated =
+                draw.objectId == object->GetID() || (i < 6 && draw.objectId == sibling->GetGameObject()->GetID());
+            assert(draw.material == proxy.structural.renderMaterial);
+            assert(draw.material->GetFloat("scale") == (animated ? float(i + 3) : 100.0f));
+            if (draw.objectId == object->GetID())
+                assert(draw.parameterBlock == renderer->GetParameterBlock(0));
+            else
+                assert(!draw.parameterBlock);
+        }
+        assert(current->DrawCalls().drawCalls.front().material->GetFloat("scale") == 1.0f);
+        assert(!current->DrawCalls().drawCalls.front().parameterBlock);
+    }
     manager.UnloadAllScenes();
 }
 
@@ -608,13 +643,13 @@ int main()
     leftCamera->SetCullingMask(~(uint32_t{1} << 2));
     bridge.PrepareFrame(false);
     auto maskedFrame = bridge.AcquirePreparedFrameForCamera(leftCamera->GetComponentID());
-    const auto worldMesh = std::find_if(maskedFrame->DrawCalls().drawCalls.begin(),
-                                      maskedFrame->DrawCalls().drawCalls.end(),
-                                      [leftCube](const auto &draw) { return draw.objectId == leftCube->GetID(); });
+    const auto worldMesh =
+        std::find_if(maskedFrame->DrawCalls().drawCalls.begin(), maskedFrame->DrawCalls().drawCalls.end(),
+                     [leftCube](const auto &draw) { return draw.objectId == leftCube->GetID(); });
     assert(worldMesh != maskedFrame->DrawCalls().drawCalls.end() && worldMesh->frustumVisible);
     const auto maskedResult = CullView(bridge, leftCamera, false);
-    const auto &maskedDraws = maskedResult.visibleDrawCallsRef ? *maskedResult.visibleDrawCallsRef
-                                                              : maskedResult.visibleDrawCalls;
+    const auto &maskedDraws =
+        maskedResult.visibleDrawCallsRef ? *maskedResult.visibleDrawCallsRef : maskedResult.visibleDrawCalls;
     assert(std::none_of(maskedDraws.begin(), maskedDraws.end(),
                         [leftCube](const auto &draw) { return draw.objectId == leftCube->GetID(); }));
     leftCube->SetLayer(0);
@@ -839,6 +874,29 @@ int main()
     assert(!twoSlotDraws[0]->parameterBlock);
     assert(twoSlotDraws[1]->parameterBlock == slotOneBlock);
 
+    // Change only the second submesh's parameters. Recycled slots must also
+    // observe a clear when no material asset or transform changed.
+    for (int i = 0; i < 8; ++i) {
+        if (i < 4)
+            twoSlotRenderer->SetParameter(1, "metallic", float(i + 1) / 10.f, false, "play-runtime");
+        else if (i == 4) {
+            twoSlotRenderer->ClearParameters(1, false, "play-runtime");
+            twoSlotRenderer->ClearParameters(1, true);
+            assert(!twoSlotRenderer->GetParameterBlock(1));
+        }
+        bridge.PrepareFrame(false);
+        const auto frame = bridge.AcquirePreparedFrameForCamera(leftCamera->GetComponentID());
+        assert(frame);
+        unsigned checked = 0;
+        for (const auto &draw : frame->DrawCalls().drawCalls) {
+            if (draw.objectId != twoSlotObject->GetID())
+                continue;
+            assert(draw.parameterBlock == twoSlotRenderer->GetParameterBlock(draw.materialSlot));
+            ++checked;
+        }
+        assert(checked == 2);
+    }
+
     // Skinning changes dynamic draw-call payload without changing camera
     // visibility. A new content publication must still invalidate a graph's
     // cached submission, or Game View will keep the first (bind) pose.
@@ -1044,9 +1102,11 @@ int main()
         assert(current.objectId == original.objectId);
         assert(current.meshVertices == original.meshVertices && current.meshIndices == original.meshIndices);
         assert(current.meshVertexBuffer == original.meshVertexBuffer);
-        assert(current.meshAssetGuid == original.meshAssetGuid && current.meshRuntimeVersion == original.meshRuntimeVersion);
+        assert(current.meshAssetGuid == original.meshAssetGuid &&
+               current.meshRuntimeVersion == original.meshRuntimeVersion);
         assert(current.meshUsesDetachedStorage == original.meshUsesDetachedStorage);
-        assert(current.meshIndexFormat == original.meshIndexFormat && current.meshGeometryView == original.meshGeometryView);
+        assert(current.meshIndexFormat == original.meshIndexFormat &&
+               current.meshGeometryView == original.meshGeometryView);
     };
     auto *offscreenRenderer = offscreenCaster->GetComponent<MeshRenderer>();
     assert(offscreenRenderer && findOffscreenShadow(maskedShadows).castsShadows);

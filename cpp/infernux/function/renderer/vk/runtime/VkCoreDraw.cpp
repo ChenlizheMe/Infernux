@@ -880,7 +880,6 @@ ShaderProgramPublication InxVkCoreModular::ResolveMeshPassProgram(MaterialRender
                                                                   ShaderCompileTarget target, bool visibleInstances,
                                                                   bool alphaClipEnabled)
 {
-    ShaderProgramPublication program = forward.shaderProgram;
     if (visibleInstances || target != ShaderCompileTarget::Forward || !alphaClipEnabled) {
         // A geometry publication can change the visible population without
         // changing the committed shader. Skip entry lookup and the owning
@@ -907,13 +906,14 @@ ShaderProgramPublication InxVkCoreModular::ResolveMeshPassProgram(MaterialRender
             }
             return {};
         }
-        program = m_shaderCache.MaterializeProgramVariant(artifact, target, forward.shaderProgram, visibleInstances,
-                                                          alphaClipEnabled);
+        auto program = m_shaderCache.MaterializeProgramVariant(artifact, target, forward.shaderProgram,
+                                                               visibleInstances, alphaClipEnabled);
         if (!program)
             return {};
         forward.meshPassPrograms.emplace_back(slot, program);
+        return program;
     }
-    return program;
+    return forward.shaderProgram;
 }
 
 bool InxVkCoreModular::PrepareMeshPassPipeline(const std::shared_ptr<InxMaterial> &material,
@@ -921,11 +921,24 @@ bool InxVkCoreModular::PrepareMeshPassPipeline(const std::shared_ptr<InxMaterial
                                                GraphMaterialFilter filter)
 {
     auto *forward = ResolveMeshMaterial(material);
-    if (!forward || !SceneDrawMatchesMaterial(filter, forward->shaderArtifact.get()))
+    std::optional<size_t> hash;
+    return !forward || PrepareMeshPassPipeline(*material, *forward, hash, pass, visibleInstances, filter);
+}
+
+bool InxVkCoreModular::PrepareMeshPassPipeline(const InxMaterial &material, MaterialRenderData &forward,
+                                               std::optional<size_t> &materialHash,
+                                               const MaterialPassPipelineDescriptor &pass, bool visibleInstances,
+                                               GraphMaterialFilter filter)
+{
+    if (!SceneDrawMatchesMaterial(filter, forward.shaderArtifact.get()))
         return true;
     const auto program =
-        ResolveMeshPassProgram(*forward, pass.target, visibleInstances, material->GetRenderState().alphaClipEnabled);
-    return !program || m_materialPipelineManager.PrepareScenePassPipeline(*material, program, pass);
+        ResolveMeshPassProgram(forward, pass.target, visibleInstances, material.GetRenderState().alphaClipEnabled);
+    if (!program)
+        return true;
+    if (!materialHash)
+        materialHash = material.GetPipelineHash();
+    return m_materialPipelineManager.PrepareScenePassPipeline(material, *materialHash, program, pass);
 }
 
 void InxVkCoreModular::DrawSceneFiltered(

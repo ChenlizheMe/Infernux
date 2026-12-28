@@ -611,10 +611,11 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     uint64_t pacedWorld = 0;
     // A docked Game view uses the same live image as the Player. Separate
     // platform windows and Scene views still own independent render turns.
-    const bool paceDockedGame = syncEditor && !sceneViewActive && !m_gui->HasPlatformWindows();
-    if (allowGameViews && (syncedPlayer || paceDockedGame) && syncInterval > 0 && !stepping && !needsWindowCapture) {
+    const bool paceDockedGame = !m_guiPlayerMode && pace && !explicitDelta && sceneManager.IsPlaying() &&
+                                !sceneManager.IsPaused() && !sceneViewActive && !m_gui->HasPlatformWindows();
+    if (allowGameViews && (pacePlayer || paceDockedGame) && !stepping && !needsWindowCapture) {
         // The live desktop image samples the latest accepted Game output at record time.
-        // Keep one image ahead of FIFO, without overwriting a frame still awaiting its
+        // Keep one image ahead of presentation, without overwriting a frame still awaiting its
         // first desktop recording. Explicit consumers and offscreen cameras remain due.
         const auto output = GameScreens().Find(PrimaryScreenWorldId());
         if (output && output->lastAccepted && output->lastAccepted->generation == output->generation &&
@@ -922,11 +923,19 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     if (presentDesktop && !m_guiPlayerMode && pace && !explicitDelta && !isFramePaced && !forceGuiBuild &&
         !needsWindowCapture && !stepping && !sceneViewActive && m_viewSchedule.order.empty()) {
         const auto output = GameScreens().Find(PrimaryScreenWorldId());
-        // Combine the next GUI revision with Game work while the previous Game image
-        // is already queued for display and its GPU work still owns a frame slot.
-        if (output && output->HasPresentationConsumer() && !output->pending.empty() && output->lastAccepted &&
-            output->presentedSequence == output->lastAccepted->sequence)
-            presentDesktop = false;
+        if (output && output->HasPresentationConsumer() && output->lastAccepted &&
+            output->presentedSequence == output->lastAccepted->sequence) {
+            // A GUI-only present of the same image can occupy the last swapchain
+            // slot just as Fixed completes. Coalesce at most once per displayed
+            // image so a long-running simulation cannot starve the editor.
+            const bool waitingForGame = paceDockedGame && sceneManager.HasPendingRuntimeContinuation() &&
+                                        output->deferredGuiSequence != output->presentedSequence &&
+                                        m_gui->IsTextureReferencedByCurrentDrawData(output->liveGuiTextureId);
+            if (waitingForGame)
+                output->deferredGuiSequence = output->presentedSequence;
+            if (!output->pending.empty() || waitingForGame)
+                presentDesktop = false;
+        }
     }
     using WindowOutput = rhi::PresentationWindowOutput;
     const auto windowOutput = !presentDesktop      ? WindowOutput::Disabled

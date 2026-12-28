@@ -901,6 +901,10 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     [[nodiscard]] bool PrepareMeshPassPipeline(const std::shared_ptr<InxMaterial> &material,
                                                const MaterialPassPipelineDescriptor &pass, bool visibleInstances,
                                                GraphMaterialFilter filter);
+    [[nodiscard]] bool PrepareMeshPassPipeline(const InxMaterial &material, MaterialRenderData &forward,
+                                               std::optional<size_t> &materialHash,
+                                               const MaterialPassPipelineDescriptor &pass, bool visibleInstances,
+                                               GraphMaterialFilter filter);
     [[nodiscard]] ShaderProgramPublication ResolveMeshPassProgram(MaterialRenderData &forward,
                                                                   ShaderCompileTarget target, bool visibleInstances,
                                                                   bool alphaClipEnabled = true);

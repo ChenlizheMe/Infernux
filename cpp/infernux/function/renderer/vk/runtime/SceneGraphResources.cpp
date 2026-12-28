@@ -21,6 +21,7 @@
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <functional>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace infernux
@@ -198,6 +199,18 @@ bool SceneRenderGraph::PrepareMeshPipelines()
             hints.push_back(source->CaptureRenderPublication());
         }
     }
+    // The same immutable material appears in several passes and in both
+    // vertex variants. Resolve its Forward data once per preparation. A
+    // pipeline replacement invalidates borrowed pointers even within this call.
+    struct PreparedMaterial
+    {
+        std::array<size_t, 2> visited{};
+        MaterialRenderData *forward = nullptr;
+        uint64_t generation = 0;
+        std::optional<size_t> hash;
+    };
+    std::unordered_map<std::shared_ptr<InxMaterial>, PreparedMaterial> prepared;
+    const auto &pipelineManager = core.GetMaterialPipelineManager();
     bool ready = true;
     const auto &draws = GetCachedDrawCalls();
     for (size_t passIndex = 0; passIndex < m_pythonGraphDesc.passes.size(); ++passIndex) {
@@ -253,27 +266,39 @@ bool SceneRenderGraph::PrepareMeshPipelines()
                 overrideMaterial = assets.LoadAsset<InxMaterial>(command->overrideMaterial, ResourceType::Material);
         }
 
-        const auto prepareVariant = [&](const std::shared_ptr<InxMaterial> &material, bool visible) {
-            bool available = core.PrepareMeshPassPipeline(material, activeDescriptor, visible, command->materialFilter);
+        const auto prepareVariant = [&](const std::shared_ptr<InxMaterial> &material, bool visible,
+                                        PreparedMaterial &entry) {
+            if (!entry.forward || entry.generation != pipelineManager.GetPipelinePublicationGeneration() ||
+                !material->IsRenderPublication() || material->IsPipelineDirty()) {
+                entry.forward = core.ResolveMeshMaterial(material);
+                if (!entry.forward)
+                    return true;
+                entry.generation = pipelineManager.GetPipelinePublicationGeneration();
+                entry.hash.reset();
+            }
+            bool available = core.PrepareMeshPassPipeline(*material, *entry.forward, entry.hash, activeDescriptor,
+                                                          visible, command->materialFilter);
             if (hasDepthPrepass && material->GetRenderState().depthWriteEnable)
-                available &=
-                    core.PrepareMeshPassPipeline(material, depthPrepassDescriptor, visible, command->materialFilter);
+                available &= core.PrepareMeshPassPipeline(*material, *entry.forward, entry.hash, depthPrepassDescriptor,
+                                                          visible, command->materialFilter);
             return available;
         };
-        std::array<std::unordered_set<const InxMaterial *>, 2> tracked;
         const auto prepare = [&](const std::shared_ptr<InxMaterial> &material, bool visible) {
-            if (material && tracked[visible].insert(material.get()).second) {
-                ready &= prepareVariant(material, visible);
-                // The dedicated sky draw cannot use a placeholder descriptor.
-                // Keep preparing only while its first texture is in flight.
-                // A failed import must not hold the view open indefinitely.
-                if (sky) {
-                    const auto &materials = core.GetMaterialPipelineManager();
-                    const auto &key = material->GetMaterialKey();
-                    if (materials.HasUnresolvedExplicitTextureProperties(key) &&
-                        materials.HasPendingTextureProperties(key))
-                        ready = false;
-                }
+            if (!material)
+                return;
+            auto &entry = prepared[material];
+            if (entry.visited[visible] == passIndex + 1)
+                return;
+            entry.visited[visible] = passIndex + 1;
+            ready &= prepareVariant(material, visible, entry);
+            // The dedicated sky draw cannot use a placeholder descriptor.
+            // Keep preparing only while its first texture is in flight.
+            // A failed import must not hold the view open indefinitely.
+            if (sky) {
+                const auto &key = material->GetMaterialKey();
+                if (pipelineManager.HasUnresolvedExplicitTextureProperties(key) &&
+                    pipelineManager.HasPendingTextureProperties(key))
+                    ready = false;
             }
         };
         // A disabled pool can become an instanced batch on its first frame.
@@ -284,9 +309,10 @@ bool SceneRenderGraph::PrepareMeshPipelines()
                 if (!SceneDrawMatchesSource(material->GetRenderQueue(), material->GetPassTag(), command->queueMin,
                                             command->queueMax, command->passTag, false))
                     continue;
-                (void)prepareVariant(material, false);
+                PreparedMaterial hint;
+                (void)prepareVariant(material, false, hint);
                 if (usesUnorderedVisible)
-                    (void)prepareVariant(material, true);
+                    (void)prepareVariant(material, true, hint);
             }
         }
         // Sky draws are appended by the view, outside the World's mesh list.

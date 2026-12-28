@@ -172,7 +172,8 @@ class MaterialPipelineManager
     /**
      * @brief Get pipeline by hash (for caching)
      */
-    [[nodiscard]] bool PrepareScenePassPipeline(const InxMaterial &material, const ShaderProgramPublication &program,
+    [[nodiscard]] bool PrepareScenePassPipeline(const InxMaterial &material, size_t materialHash,
+                                                const ShaderProgramPublication &program,
                                                 const MaterialPassPipelineDescriptor &pass);
     void WaitAndPublishPreparedScenePipelines();
     VkPipeline GetCachedPipeline(size_t pipelineHash) const;

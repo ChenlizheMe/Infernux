@@ -3,6 +3,7 @@
 #include "SceneEnvironment.h"
 #include "SceneRenderer.h"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -74,7 +75,8 @@ class SceneRenderExtractor final
     void CapturePrimaryView(RenderWorldFrame &frame, Camera *camera);
     void CaptureViews(RenderWorldFrame &frame, Camera *primary, bool includeEditorView);
     bool CaptureMeshPublications(RenderWorldFrame &frame);
-    void CaptureMaterialPublications(RenderWorldFrame &frame);
+    void RefreshMaterialPublications(RenderWorldFrame &frame);
+    void CaptureMaterialPublications(RenderWorldFrame &frame, bool collected);
     void CaptureLighting(RenderWorldFrame &frame);
     enum class Source
     {
@@ -121,7 +123,17 @@ class SceneRenderExtractor final
     uint64_t m_lightingGeneration = 0;
     bool m_materialPublicationsChanged = false;
     bool m_materialAssetPublicationsChanged = false;
-    std::unordered_map<const InxMaterial *, std::weak_ptr<InxMaterial>> m_lastMaterialPublications;
+    struct MaterialPublication
+    {
+        std::weak_ptr<InxMaterial> value;
+        size_t sourceIndex = SIZE_MAX;
+        size_t firstProxy = SIZE_MAX;
+        size_t firstDraw = SIZE_MAX;
+    };
+    std::unordered_map<const InxMaterial *, MaterialPublication> m_lastMaterialPublications;
+    // Intrusive indices into an unchanged draw layout, never pointers into a recycled frame.
+    std::vector<size_t> m_nextMaterialProxy;
+    std::vector<size_t> m_nextMaterialDraw;
     struct ParameterPublication
     {
         std::weak_ptr<const RendererParameterBlock> source;

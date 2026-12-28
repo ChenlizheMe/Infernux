@@ -613,11 +613,11 @@ MaterialPipelineManager::GetOrCreateRenderData(std::shared_ptr<InxMaterial> mate
     return result;
 }
 
-bool MaterialPipelineManager::PrepareScenePassPipeline(const InxMaterial &material,
+bool MaterialPipelineManager::PrepareScenePassPipeline(const InxMaterial &material, size_t materialHash,
                                                        const ShaderProgramPublication &program,
                                                        const MaterialPassPipelineDescriptor &pass)
 {
-    const auto hash = FoldPassPipelineHash(material.GetPipelineHash(), pass, program->GetVariantKey());
+    const auto hash = FoldPassPipelineHash(materialHash, pass, program->GetVariantKey());
     if (const auto cached = m_pipelineCache.find(hash); cached != m_pipelineCache.end() && cached->second) {
         const auto progIt = m_pipelinePrograms.find(hash);
         if (progIt == m_pipelinePrograms.end() || progIt->second.get() == program.get()) {

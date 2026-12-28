@@ -60,6 +60,7 @@ class GameScreenOutputs final
         uint64_t liveGuiTextureId = 0;
         uint64_t guiRecordedSequence = 0, guiRecordingCount = 0;
         uint64_t presentedSequence = 0, presentedCount = 0, presentedNs = 0;
+        uint64_t deferredGuiSequence = 0;
         uint64_t slotStalls = 0;
         GameScreenColorContract colorContract;
         OwnedDiagnostic colorDiagnostic;
