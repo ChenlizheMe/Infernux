@@ -420,21 +420,48 @@ class StepBuilder
         return slot;
     }
 
+    bool TryReuseScratch(const std::string &name, uint32_t slot)
+    {
+        if (programsOnly || !reusableScratchPorts)
+            return false;
+        // Adjacent scene layouts normally bind scratch in the same order.
+        // Optional stages may change it, so always match the name before use.
+        const auto &previous = *reusableScratchPorts;
+        const auto index = scratchPortSlots.size();
+        const auto found =
+            index < previous.size() && previous[index].first == name
+                ? previous.begin() + index
+                : std::find_if(
+                      previous.begin(), previous.end(), [&](const auto &entry) { return entry.first == name; });
+        if (found == previous.end())
+            return false;
+        const auto &buffer = found->second;
+        if (!buffer || buffer->IsFrozen() || buffer->GetAllocation()->IsReadProtected() ||
+            !buffer->GetHost().SharesServicesWith(host) || !buffer->GetBuffer().IsValid() ||
+            !slots[slot].Accepts(buffer->GetDesc()) || !buffer->HasInitializedRange(0, Range(slot).byteSize))
+            return false;
+        reusedPortInputs.emplace_back(static_cast<uint32_t>(ports.size()), buffer);
+        return true;
+    }
+
+    // A complete writer in the fixed recipe produces these rows from scratch.
+    // Binding the predecessor as an output preserves the first-writer proof:
+    // stale data cannot satisfy a read, even when the old allocation was initialized.
+    uint32_t OverwrittenScratch(std::string name, uint64_t words, BufferUsageFlags usage = BufferUsageFlags::None)
+    {
+        const auto slot = Slot(words, usage);
+        if (worlds == 1 && initialWorlds && !programsOnly) {
+            if (TryReuseScratch(name, slot))
+                ports.push_back({name, Range(slot), false});
+            scratchPortSlots.emplace_back(std::move(name), slot);
+        }
+        return slot;
+    }
+
     uint32_t ReusableZero(std::string name, uint64_t words, BufferUsageFlags usage = BufferUsageFlags::None)
     {
         const auto slot = Slot(words, usage);
-        if (!programsOnly && reusableScratchPorts) {
-            if (const auto found = reusableScratchPorts->find(name); found != reusableScratchPorts->end()) {
-                const auto &buffer = found->second;
-                const auto range = Range(slot);
-                if (buffer && !buffer->IsFrozen() && !buffer->GetAllocation()->IsReadProtected() &&
-                    buffer->GetHost().SharesServicesWith(host) && buffer->GetBuffer().IsValid() &&
-                    slots[slot].Accepts(buffer->GetDesc()) && buffer->HasInitializedRange(0, range.byteSize)) {
-                    const auto portIndex = static_cast<uint32_t>(ports.size());
-                    reusedPortInputs.emplace_back(portIndex, buffer);
-                }
-            }
-        }
+        TryReuseScratch(name, slot);
         scratchPortSlots.emplace_back(name, slot);
         ClearOnInitialize(std::move(name), slot);
         return slot;
@@ -443,23 +470,12 @@ class StepBuilder
     uint32_t TransientScratch(std::string name, uint64_t words, BufferUsageFlags usage = BufferUsageFlags::None)
     {
         const auto slot = Slot(words, usage);
-        if (!programsOnly && reusableScratchPorts) {
-            if (const auto found = reusableScratchPorts->find(name); found != reusableScratchPorts->end()) {
-                const auto &buffer = found->second;
-                const auto range = Range(slot);
-                if (buffer && !buffer->IsFrozen() && !buffer->GetAllocation()->IsReadProtected() &&
-                    buffer->GetHost().SharesServicesWith(host) && buffer->GetBuffer().IsValid() &&
-                    slots[slot].Accepts(buffer->GetDesc()) && buffer->HasInitializedRange(0, range.byteSize)) {
-                    const auto portIndex = static_cast<uint32_t>(ports.size());
-                    ports.push_back({name, range, true});
-                    reusedPortInputs.emplace_back(portIndex, buffer);
-                    scratchPortSlots.emplace_back(std::move(name), slot);
-                    return slot;
-                }
-            }
-        }
+        const bool reuse = TryReuseScratch(name, slot);
         scratchPortSlots.emplace_back(name, slot);
-        ClearOnInitialize(std::move(name), slot);
+        if (reuse)
+            ports.push_back({std::move(name), Range(slot), true});
+        else
+            ClearOnInitialize(std::move(name), slot);
         return slot;
     }
 
@@ -549,7 +565,7 @@ class StepBuilder
     std::vector<ComputeWorkDispatch> dispatches;
     std::vector<ComputeWorkDispatch> initialize;
     std::vector<InitialValue> initial;
-    const std::unordered_map<std::string, std::shared_ptr<ComputeBuffer>> *reusableScratchPorts = nullptr;
+    const InxPhyGpuStateHandoff::ScratchPorts *reusableScratchPorts = nullptr;
     std::vector<std::pair<uint32_t, std::shared_ptr<ComputeBuffer>>> reusedPortInputs;
     std::vector<std::pair<std::string, uint32_t>> scratchPortSlots;
 
@@ -575,6 +591,10 @@ inline ComputeDispatchDesc BindDispatch(ComputeWorkDispatch command,
     snapshot.groupCountY = command.groupCountY;
     snapshot.proof.emplace();
     snapshot.proof->writes = std::move(command.completeWrites);
+    snapshot.buffers.reserve(command.bindings.size());
+    snapshot.bufferAccesses.reserve(command.bindings.size());
+    if (command.bindings.size() > 1)
+        snapshot.proof->reads.reserve(command.bindings.size());
     for (const auto &binding : command.bindings) {
         if (binding.access != W)
             snapshot.proof->reads.push_back(

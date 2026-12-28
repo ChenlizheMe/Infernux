@@ -400,7 +400,8 @@ struct InxPhyGpuStateHandoff
     std::vector<WorldClockSeed> worldClocks{};
     std::shared_ptr<const std::vector<ModelWords>> sharedConvexSource{};
     std::shared_ptr<rhi::ComputeBuffer> sharedConvexModel{};
-    std::unordered_map<std::string, std::shared_ptr<rhi::ComputeBuffer>> reusableScratchPorts{};
+    using ScratchPorts = std::vector<std::pair<std::string, std::shared_ptr<rhi::ComputeBuffer>>>;
+    std::shared_ptr<const ScratchPorts> reusableScratchPorts{};
 };
 
 /// Resident state and fixed-step work for worlds that share one compiled model.
@@ -560,7 +561,11 @@ class InxPhyGpuStep
     {
         return m_convexModelBuffer ? m_convexModelBuffer->Freeze() : nullptr;
     }
-    void CollectReusableScratchPorts(std::unordered_map<std::string, std::shared_ptr<rhi::ComputeBuffer>> &out) const;
+    [[nodiscard]] const std::shared_ptr<const InxPhyGpuStateHandoff::ScratchPorts> &
+    ReusableScratchPorts() const noexcept
+    {
+        return m_reusableScratchPorts;
+    }
 
     [[nodiscard]] PhysicsGpuJointMotionRead PrepareJointMotion(const PhysicsGpuPoseSource &source,
                                                                const std::vector<uint32_t> &rows, bool readback) const;
@@ -788,7 +793,7 @@ class InxPhyGpuStep
     FixedInputs m_fixedInputs;
     std::shared_ptr<const std::vector<ModelWords>> m_sharedConvexSource;
     std::shared_ptr<rhi::ComputeBuffer> m_convexModelBuffer;
-    std::vector<std::pair<std::string, std::shared_ptr<rhi::ComputeBuffer>>> m_reusableScratchPorts;
+    std::shared_ptr<const InxPhyGpuStateHandoff::ScratchPorts> m_reusableScratchPorts;
     ModelDimensions m_dimensions{};
     ShaderCodeTarget m_shaderTarget{ShaderCodeTarget::SpirV};
     mutable std::unordered_map<uint64_t, VramSnapshotTemplate> m_vramSnapshots;

@@ -161,7 +161,11 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     StepBuilder b(host, target, worlds, independentScene ? &initialWorlds : nullptr, programs != nullptr);
     b.sharedConvexSource = handoff.sharedConvexSource;
     b.sharedConvexModel = handoff.sharedConvexModel;
-    b.reusableScratchPorts = handoff.reusableScratchPorts.empty() ? nullptr : &handoff.reusableScratchPorts;
+    b.reusableScratchPorts = handoff.reusableScratchPorts.get();
+    if (b.reusableScratchPorts) {
+        b.scratchPortSlots.reserve(b.reusableScratchPorts->size());
+        b.reusedPortInputs.reserve(b.reusableScratchPorts->size());
+    }
     const uint32_t allWorldsEnabled = 1;
     b.worldSelection = b.Seed("fixedWorldSelection", 1, &allWorldsEnabled, worlds);
     const auto dimensions = b.Seed("model", 8, &model.dimensions, 1, BufferUsageFlags::Uniform);
@@ -1487,11 +1491,13 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         step->m_convexModelBuffer = buffers[b.convexModelSlot];
     }
     if (!b.scratchPortSlots.empty()) {
-        step->m_reusableScratchPorts.reserve(b.scratchPortSlots.size());
+        auto scratch = std::make_shared<InxPhyGpuStateHandoff::ScratchPorts>();
+        scratch->reserve(b.scratchPortSlots.size());
         for (auto &[name, slot] : b.scratchPortSlots) {
             if (slot < residentSlots && slot < buffers.size() && buffers[slot])
-                step->m_reusableScratchPorts.emplace_back(std::move(name), buffers[slot]);
+                scratch->emplace_back(std::move(name), buffers[slot]);
         }
+        step->m_reusableScratchPorts = std::move(scratch);
     }
     if (response) {
         step->m_constraintRowCapacity = response->constraintRows;
@@ -1521,15 +1527,4 @@ InxPhyGpuStep::InxPhyGpuStep(std::shared_ptr<rhi::ComputeWorkInstance> work, rhi
 {
 }
 
-void InxPhyGpuStep::CollectReusableScratchPorts(
-    std::unordered_map<std::string, std::shared_ptr<rhi::ComputeBuffer>> &out) const
-{
-    out.reserve(out.size() + m_reusableScratchPorts.size());
-    for (const auto &[name, buffer] : m_reusableScratchPorts) {
-        if (buffer && !buffer->IsFrozen() && !buffer->GetAllocation()->IsReadProtected() &&
-            buffer->GetBuffer().IsValid()) {
-            out.try_emplace(name, buffer);
-        }
-    }
-}
 } // namespace infernux::physics::inxphygpu

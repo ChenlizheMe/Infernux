@@ -8,6 +8,7 @@
 #include <function/renderer/RhiRenderGraph.h>
 #include <function/renderer/RhiRenderGraphProgram.h>
 #include <function/renderer/SceneDrawRouting.h>
+#include <function/renderer/SceneMaterialResourceVisits.h>
 #include <function/renderer/SceneRenderGraph.h>
 #include <function/renderer/SceneShadowMeshDemand.h>
 #include <function/renderer/gui/WorldUIDepthReplay.h>
@@ -30,6 +31,38 @@ using namespace infernux;
 
 namespace
 {
+
+void CheckMaterialResourceVisits()
+{
+    auto first = std::make_shared<InxMaterial>();
+    auto other = std::make_shared<InxMaterial>();
+    DrawCall draw;
+    draw.material = first;
+    draw.identity.domain = RenderDomain::SceneGeometry;
+    SceneMaterialResourceVisits visits;
+    draw.frustumVisible = false;
+    assert(!visits.For(*first).IncludeDirect(draw));
+    draw.frustumVisible = true;
+    auto parameters = std::make_shared<RendererParameterBlock>();
+    parameters->buffers.emplace("deformation", nullptr);
+    draw.parameterBlock = parameters;
+    assert(visits.For(*first).IncludeDirect(draw));
+    draw.parameterBlock.reset();
+    assert(visits.For(*first).IncludeDirect(draw));
+    draw.material = other;
+    assert(visits.For(*other).IncludeDirect(draw));
+    draw.material = first;
+    assert(!visits.For(*first).IncludeDirect(draw));
+    draw.parameterBlock = parameters;
+    assert(visits.For(*first).IncludeDirect(draw));
+    draw.parameterBlock.reset();
+    draw.identity.domain = RenderDomain::Skybox;
+    assert(visits.For(*first).IncludeDirect(draw));
+    assert(!visits.For(*first).IncludeDirect(draw));
+    // Subsequent frames must choose from the current visible instances.
+    SceneMaterialResourceVisits nextFrame;
+    assert(nextFrame.For(*first).IncludeDirect(draw));
+}
 
 void CheckMaterialPassResourceReads()
 {
@@ -1779,6 +1812,7 @@ RenderGraphDescription MakeAttachmentGraph(int secondColorSlot, uint32_t readOnl
 
 int main(int argc, char **argv)
 {
+    CheckMaterialResourceVisits();
     CheckMaterialPassResourceReads();
     CheckComputeWorkDeclarations();
     CheckCameraColorCommit();

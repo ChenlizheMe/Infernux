@@ -1200,9 +1200,8 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
             }
             const auto *oldRuntime = predecessors[next].runtime;
             if (predecessors[next].stealTransientScratch && oldRuntime && oldRuntime->m_step &&
-                handoff.reusableScratchPorts.empty()) {
-                oldRuntime->m_step->CollectReusableScratchPorts(handoff.reusableScratchPorts);
-            }
+                !handoff.reusableScratchPorts)
+                handoff.reusableScratchPorts = oldRuntime->m_step->ReusableScratchPorts();
             if (!handoff.sharedConvexModel && scene.collision.sharedConvexData) {
                 if (previous->m_convexModelBuffer &&
                     previous->m_sharedConvexSource == scene.collision.sharedConvexData) {

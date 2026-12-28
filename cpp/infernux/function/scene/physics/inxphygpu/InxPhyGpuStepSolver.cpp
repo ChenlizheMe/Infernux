@@ -192,10 +192,11 @@ void AddSceneContinuousCollision(StepBuilder &b, const InxPhyGpuModel &model, co
 
     const bool reduced = ccd.work != NoModelIndex;
     const uint64_t continuationRows = INX_CCD_STATE_ROWS(ccd.impactCapacity);
-    const auto state = b.Slot(4 * continuationRows * b.worlds);
+    const auto state = b.OverwrittenScratch("ccdRounds", 4 * continuationRows * b.worlds);
     const uint64_t roundRows = uint64_t{ccd.impactCapacity} / 2 + 1;
-    const std::array<uint32_t, 2> grids{b.Slot(4 * (roundRows + 2), BufferUsageFlags::Indirect),
-                                        b.Slot(4 * roundRows, BufferUsageFlags::Indirect)};
+    const std::array<uint32_t, 2> grids{
+        b.OverwrittenScratch("ccdRoundGrid", 4 * (roundRows + 2), BufferUsageFlags::Indirect),
+        b.OverwrittenScratch("ccdRefitGrid", 4 * roundRows, BufferUsageFlags::Indirect)};
     auto gridInit = b.Dispatch("scene_ccd", "init_scene_ccd_rounds", 1,
                                {{10, ccd.table, R}, {34, grids[0], W, true}, {35, grids[1], W, true}});
     gridInit.groupCountY = 1;
@@ -645,8 +646,8 @@ void AppendContactRowBuilder(StepBuilder &b, const InxPhyGpuModel &model, const 
     const auto across = [count = b.worlds](uint64_t words) { return words * count; };
     if (cfg.detectContacts && (!cfg.singleTileContactRows || !cfg.compactContactWake)) {
         const auto phases = ContactMergeWork + cfg.mergeLevels + cfg.tiledContactRows;
-        cfg.contactWork = {b.Slot(uint64_t{phases} * (uint64_t{b.worlds} + 1)),
-                           b.Slot(4 * uint64_t{phases}, BufferUsageFlags::Indirect)};
+        cfg.contactWork = {b.OverwrittenScratch("contactOffsets", uint64_t{phases} * (uint64_t{b.worlds} + 1)),
+                           b.OverwrittenScratch("contactGrids", 4 * uint64_t{phases}, BufferUsageFlags::Indirect)};
         b.dispatches.push_back(b.Dispatch("contact_constraints", "plan_contact_work", phases,
                                           {{0, cfg.settings, R},
                                            {2, stream.counts, R},
@@ -1177,8 +1178,8 @@ ContactResponse AppendAvbdSolver(StepBuilder &b, const InxPhyGpuModel &model, co
             graphWords = padded;
     }
     const auto graph = b.ReusableZero("avbdGraph", graphWords);
-    const auto primalReject = b.Slot(b.worlds);
-    const auto grids = b.Zero("avbdDispatch", 4u * (countGrid + 1u), BufferUsageFlags::Indirect);
+    const auto primalReject = b.OverwrittenScratch("primalReject", b.worlds);
+    const auto grids = b.ReusableZero("avbdDispatch", 4u * (countGrid + 1u), BufferUsageFlags::Indirect);
     const auto motion = b.Zero("avbdDisplacement", across(2ull * cfg.nv));
     const auto velMotion = b.Zero("avbdVelocityDisplacement", across(cfg.nv));
     const auto states = b.TransientScratch("avbdRows", across(4ull * cfg.rows));
@@ -1187,9 +1188,9 @@ ContactResponse AppendAvbdSolver(StepBuilder &b, const InxPhyGpuModel &model, co
     const auto dualLeaders = b.TransientScratch("avbdDualLeaders", across(4ull * cfg.rows));
     // The final dual update retires the leaders before projection writes its rows.
     const auto positionRows = dualLeaders;
-    const auto dualLeaderCounts = b.Slot(b.worlds);
-    const auto dualLeaderGrid = b.Slot(4u, BufferUsageFlags::Indirect);
-    const auto accepted = b.Slot(b.worlds);
+    const auto dualLeaderCounts = b.OverwrittenScratch("leaderCounts", b.worlds);
+    const auto dualLeaderGrid = b.OverwrittenScratch("leaderGrid", 4u, BufferUsageFlags::Indirect);
+    const auto accepted = b.OverwrittenScratch("avbdAccepted", b.worlds);
     const uint32_t stationaryWords = StationaryReportWordsPerWorld(cfg, wake, contactReports, substeps);
     cfg.status = b.Zero("fixedStepStatus",
                         across(1ull + (contactReports ? substeps + stationaryWords : 0)) + uint32_t(contactReports),
@@ -1310,9 +1311,13 @@ ContactResponse AppendAvbdSolver(StepBuilder &b, const InxPhyGpuModel &model, co
     finalizeLeaders.groupCountY = 1;
     b.dispatches.push_back(std::move(finalizeLeaders));
     std::vector<ComputeWorkDispatch> primalSweep, stabilizationSweep;
+    const auto sweepSize = std::min(colors, blocks);
+    primalSweep.reserve(sweepSize);
+    if (stabilizePose)
+        stabilizationSweep.reserve(sweepSize);
     // Each body can introduce at most one new color after all its higher-priority neighbors.
     // Up to twelve blocks therefore finish coloring within twelve rounds without overflow.
-    for (uint32_t color = 0; color < std::min(colors, blocks); ++color) {
+    for (uint32_t color = 0; color < sweepSize; ++color) {
         const bool overflow = color + 1 == colors;
         const ModelWords options{color, model.dimensions.layout[3], 0, 0};
         const auto uniform = b.Seed("avbdColor" + std::to_string(color), 4, &options, 1, BufferUsageFlags::Uniform);
@@ -1343,10 +1348,14 @@ ContactResponse AppendAvbdSolver(StepBuilder &b, const InxPhyGpuModel &model, co
                                   {21, dualLeaders, R},
                                   {22, dualLeaderCounts, R}});
     dualUpdate.indirectArguments = ComputeWorkRange{dualLeaderGrid, 0, ComputeIndirectArguments::ByteSize};
-    for (uint32_t i = 0; i < InxPhyGpuContactSolver::IterationCount; ++i) {
+    for (uint32_t i = 1; i < InxPhyGpuContactSolver::IterationCount; ++i) {
         b.dispatches.insert(b.dispatches.end(), primalSweep.begin(), primalSweep.end());
         b.dispatches.push_back(dualUpdate);
     }
+    static_assert(InxPhyGpuContactSolver::IterationCount > 0);
+    b.dispatches.insert(b.dispatches.end(), std::make_move_iterator(primalSweep.begin()),
+                        std::make_move_iterator(primalSweep.end()));
+    b.dispatches.push_back(std::move(dualUpdate));
 
     b.Add("contact_avbd_primal", "avbd_save_velocity_motion", cfg.nv,
           {{0, cfg.settings, R},
@@ -1363,7 +1372,8 @@ ContactResponse AppendAvbdSolver(StepBuilder &b, const InxPhyGpuModel &model, co
                                                             {20, denseJacobians, R},
                                                             {23, velMotion, R},
                                                             {24, positionRows, W}}));
-        b.dispatches.insert(b.dispatches.end(), stabilizationSweep.begin(), stabilizationSweep.end());
+        b.dispatches.insert(b.dispatches.end(), std::make_move_iterator(stabilizationSweep.begin()),
+                            std::make_move_iterator(stabilizationSweep.end()));
     }
 
     // A failed primal factorization may not publish reactions or replace accepted history.

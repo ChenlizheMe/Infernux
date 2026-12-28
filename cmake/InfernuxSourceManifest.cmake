@@ -230,6 +230,7 @@ set(INFERNUX_ALL_CPP_RUNTIME_FILES
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/SceneInstancePacking.h"
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/SceneMaterialPass.cpp"
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/SceneMaterialPass.h"
+    "${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/SceneMaterialResourceVisits.h"
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/SceneMeshStatistics.h"
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/SceneMeshVisibility.cpp"
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/renderer/SceneMeshVisibility.h"

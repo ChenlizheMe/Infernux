@@ -867,18 +867,28 @@ PhysicsWorld::CollectCpuPoseReads(const std::vector<Transform *> &requested, boo
     auto &transforms = TransformECSStore::Instance();
     // Inherited author/cache maintenance deliberately reads stored CPU values.
     // A new demand boundary must not promote those existing suppressed reads.
-    if (!IsInitialized() || transforms.IsPhysicsPoseReadSuppressed())
+    if (requested.empty() || !IsInitialized() || transforms.IsPhysicsPoseReadSuppressed())
         return {};
     std::vector<std::pair<Transform *, Rigidbody *>> physical;
-    std::unordered_map<Transform *, uint8_t> visited;
-    visited.reserve(requested.size());
+    // Large render batches often share ancestors. One visit byte per live
+    // slot costs less than a hash node per request, but a small query in a
+    // large store should pay only for the transforms it actually touches.
+    std::vector<uint8_t> visitsBySlot;
+    std::unordered_map<Transform *, uint8_t> sparseVisits;
+    if (transforms.Capacity() / (sizeof(void *) * 3) < requested.size())
+        visitsBySlot.resize(transforms.Capacity());
+    else
+        sparseVisits.reserve(requested.size());
     std::unordered_set<Rigidbody *> selectedBodies;
     auto &physics = PhysicsECSStore::Instance();
     const auto collect = [&](auto &&self, Transform *transform, bool world) -> void {
         if (!transform)
             return;
         const uint8_t bit = world ? 2u : 1u;
-        auto &visits = visited[transform];
+        const auto handle = transform->GetECSHandle();
+        const bool localSlot =
+            !visitsBySlot.empty() && &transform->Store() == &transforms && transforms.IsValid(handle);
+        auto &visits = localSlot ? visitsBySlot[handle.index] : sparseVisits[transform];
         if (visits & bit)
             return;
         visits |= bit;
@@ -888,7 +898,6 @@ PhysicsWorld::CollectCpuPoseReads(const std::vector<Transform *> &requested, boo
         // Local getters need parent affine data only for a stored world
         // override; ordinary stored local TRS must respect disabled/static
         // nearest-actor barriers instead of querying every higher ancestor.
-        const auto handle = transform->GetECSHandle();
         const bool needsParent =
             world || (transforms.IsFrameCacheActiveFor(handle) && transforms.HasFrameCacheWorldPoseOverride(handle));
         auto *parentObject = object->GetParent();
