@@ -739,15 +739,30 @@ PhysicsGpuRenderBindings::Prepared PhysicsGpuRenderBindings::Prepare(SnapshotPtr
     Prepared prepared;
     prepared.snapshot = std::move(snapshot);
     const auto &captured = *prepared.snapshot;
-    std::vector<std::optional<PhysicsGpuBodyPoseBinding>> actors;
-    actors.reserve(captured.transforms.size());
-    for (const auto &transform : captured.transforms)
-        actors.push_back(transform.bodyId == UINT32_MAX ? std::nullopt : resolve(transform.actor, transform.bodyId));
-    std::vector<uint32_t> nodeIndices(captured.transforms.size(), NoNode);
+    struct NodeSetup
+    {
+        std::optional<PhysicsGpuBodyPoseBinding> body;
+        uint32_t index = NoNode;
+        bool feedsActor = false;
+    };
+    std::vector<NodeSetup> nodes;
+    nodes.reserve(captured.transforms.size());
     uint32_t nodeCount = 0;
-    for (size_t i = 0; i < actors.size(); ++i)
-        if (actors[i])
-            nodeIndices[i] = nodeCount++;
+    for (const auto &transform : captured.transforms) {
+        auto &node = nodes.emplace_back();
+        if (transform.bodyId != UINT32_MAX)
+            node.body = resolve(transform.actor, transform.bodyId);
+        if (node.body)
+            node.index = nodeCount++;
+    }
+    // A visual child needs only its forward matrix. Only paths leading
+    // into a physical node also contribute inverse matrices and rotations.
+    for (size_t end = nodes.size(); end > 0; --end) {
+        const auto parent = captured.transforms[end - 1].parent;
+        const auto &node = nodes[end - 1];
+        if (parent != NoNode && (node.body || node.feedsActor))
+            nodes[parent].feedsActor = true;
+    }
     prepared.poses.nodes.resize(nodeCount);
     struct OrdinaryChain
     {
@@ -761,13 +776,13 @@ PhysicsGpuRenderBindings::Prepared PhysicsGpuRenderBindings::Prepare(SnapshotPtr
     // Capture is parent-first. Each ordinary path is composed once and ends
     // at the nearest accepted physical root; independent child actors restart
     // the path instead of inheriting the parent's numerical pose a second time.
-    for (size_t i = 0; i < actors.size(); ++i) {
+    for (size_t i = 0; i < nodes.size(); ++i) {
         const auto &transform = captured.transforms[i];
         const auto &parent = transform.parent == NoNode ? noParent : chains[transform.parent];
         auto &chain = chains[i];
-        if (actors[i]) {
-            auto &node = prepared.poses.nodes[nodeIndices[i]];
-            node.bodyParent = {actors[i]->row, parent.root == NoNode ? NoNode : nodeIndices[parent.root], 0, 0};
+        if (nodes[i].body) {
+            auto &node = prepared.poses.nodes[nodes[i].index];
+            node.bodyParent = {nodes[i].body->row, parent.root == NoNode ? NoNode : nodes[parent.root].index, 0, 0};
             node.localScale = Float4(glm::vec4(transform.scale, 0));
             node.parentRotation = {parent.rotation.x, parent.rotation.y, parent.rotation.z, parent.rotation.w};
             node.parentLocalToAncestor0 = Float4(parent.affine[0]);
@@ -782,8 +797,10 @@ PhysicsGpuRenderBindings::Prepared PhysicsGpuRenderBindings::Prepare(SnapshotPtr
         } else {
             chain.root = parent.root;
             chain.affine = parent.affine * transform.LocalMatrix();
-            chain.inverse = transform.LocalInverse() * parent.inverse;
-            chain.rotation = Multiply(parent.rotation, transform.rotation);
+            if (nodes[i].feedsActor) {
+                chain.inverse = transform.LocalInverse() * parent.inverse;
+                chain.rotation = Multiply(parent.rotation, transform.rotation);
+            }
         }
     }
     // Match the allocation to the device buffer bucket. Ordinary children can
@@ -805,7 +822,7 @@ PhysicsGpuRenderBindings::Prepared PhysicsGpuRenderBindings::Prepare(SnapshotPtr
         if (root == NoNode)
             continue;
         physics::gpu_render::PoseBinding binding{};
-        binding.nodeIndex = {nodeIndices[root], 0, 0, 0};
+        binding.nodeIndex = {nodes[root].index, 0, 0, 0};
         binding.objectLocal0 = Float4(chain.affine[0]);
         binding.objectLocal1 = Float4(chain.affine[1]);
         binding.objectLocal2 = Float4(chain.affine[2]);
@@ -815,7 +832,7 @@ PhysicsGpuRenderBindings::Prepared PhysicsGpuRenderBindings::Prepare(SnapshotPtr
         binding.boundsExtent = Float4(glm::vec4((renderer.boundsMax - renderer.boundsMin) * 0.5f, 0));
         prepared.poses.bindings.push_back(binding);
         prepared.targets.push_back(
-            {i, captured.transforms[root].actor, actors[root]->id, Continuity(captured, actors[root]->id)});
+            {i, captured.transforms[root].actor, nodes[root].body->id, Continuity(captured, nodes[root].body->id)});
     }
     if (paddedBindings > activeBindings) {
         // Bucket pose binding capacity in multiples of 256 so incremental runtime

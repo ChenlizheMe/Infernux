@@ -215,36 +215,29 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     controls.worlds = worlds;
     std::optional<BodyControlSlots> controlSlots;
     bool hasArticulatedBodies = false;
+    if (bodyCommandCapacity != 0)
+        controls.motion.resize(nb, Uncontrolled);
     for (uint32_t index = 1; index < nb; ++index) {
         const auto &body = model.bodies[index];
         const auto independentJoint = body.dofs[1] == 0
                                           ? body.hierarchy[2] == 0
                                           : body.hierarchy[2] == 1 && model.joints[body.hierarchy[1]].indices[0] ==
                                                                           static_cast<uint32_t>(ModelJointType::Free);
-        if (body.hierarchy[0] != 0 || !independentJoint)
-            hasArticulatedBodies = true;
+        const bool articulated = body.hierarchy[0] != 0 || !independentJoint;
+        hasArticulatedBodies |= articulated;
+        if (!bodyCommandCapacity)
+            continue;
+        if (articulated)
+            controls.motion[index] = ArticulatedControl;
+        else if (body.dofs[1] != 0)
+            controls.motion[index] = DynamicControl;
+        else if (body.hierarchy[3] != NoModelIndex)
+            controls.motion[index] = KinematicControl;
+        else if (body.dofs[2] != 0)
+            controls.motion[index] = StaticControl;
     }
-    if (bodyCommandCapacity != 0) {
-        controls.motion.resize(nb, Uncontrolled);
-        for (uint32_t index = 1; index < nb; ++index) {
-            const auto &body = model.bodies[index];
-            const auto independentJoint =
-                body.dofs[1] == 0 ? body.hierarchy[2] == 0
-                                  : body.hierarchy[2] == 1 && model.joints[body.hierarchy[1]].indices[0] ==
-                                                                  static_cast<uint32_t>(ModelJointType::Free);
-            if (body.hierarchy[0] != 0 || !independentJoint) {
-                controls.motion[index] = ArticulatedControl;
-                continue;
-            }
-            if (body.dofs[1] != 0)
-                controls.motion[index] = DynamicControl;
-            else if (body.hierarchy[3] != NoModelIndex)
-                controls.motion[index] = KinematicControl;
-            else if (body.dofs[2] != 0)
-                controls.motion[index] = StaticControl;
-        }
+    if (bodyCommandCapacity != 0)
         controlSlots = BindBodyControls(b, model, bodyCommandCapacity, multiple);
-    }
     const bool allIndependentBodies = controlSlots && !hasArticulatedBodies;
     const bool hasGeometry = collision && model.dimensions.layout[0] != 0;
     const bool detectContacts = hasGeometry && collision->hasCandidatePairs;
