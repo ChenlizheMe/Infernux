@@ -39,6 +39,13 @@ class PhysicsTargetReference
     };
 
     [[nodiscard]] Component *GetComponent() const;
+    // Compare two captured identities without resolving either component. Only
+    // GetComponent() can establish that a retained pointer is still live.
+    [[nodiscard]] bool SameComponentIdentity(const PhysicsTargetReference &other) const noexcept
+    {
+        return m_componentGeneration == other.m_componentGeneration && m_componentId == other.m_componentId &&
+               !m_registry.owner_before(other.m_registry) && !other.m_registry.owner_before(m_registry);
+    }
     [[nodiscard]] Collider *GetCollider() const;
     [[nodiscard]] GameObject *GetGameObject() const;
 

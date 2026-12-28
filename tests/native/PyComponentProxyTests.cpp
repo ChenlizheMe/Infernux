@@ -176,6 +176,7 @@ void TestRetainedPhysicsTargets()
     const py::object firstWrapper = py::cast(first, py::return_value_policy::reference);
     const uint64_t id = first->GetComponentID();
     const infernux::PhysicsTargetReference retiredCollider(first);
+    assert(retiredCollider.SameComponentIdentity(infernux::PhysicsTargetReference(first)));
     assert(retiredCollider.GetCollider() == first);
     first->~BoxCollider();
     assert(!firstWrapper.attr("__bool__")().cast<bool>());
@@ -194,6 +195,7 @@ void TestRetainedPhysicsTargets()
     assert(secondWrapper.attr("__bool__")().cast<bool>());
     assert(retiredCollider.GetCollider() == nullptr);
     const infernux::PhysicsTargetReference replacementCollider(second);
+    assert(!retiredCollider.SameComponentIdentity(replacementCollider));
     assert(replacementCollider.GetCollider() == second);
     second->~BoxCollider();
     assert(replacementCollider.GetCollider() == nullptr);

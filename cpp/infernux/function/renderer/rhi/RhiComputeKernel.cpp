@@ -501,7 +501,10 @@ ComputeKernel::PreparedDispatch ComputeKernel::CaptureDispatch(
     PreparedDispatch result;
     result.kernel = shared_from_this();
     result.bufferSlices = std::move(bufferSlices);
-    result.allocations.reserve(buffers.size());
+    // An indirect argument occupies one additional entry in both arrays.
+    const size_t storageCount = buffers.size() + indirectArguments.has_value();
+    result.allocations.reserve(storageCount);
+    result.states.reserve(storageCount);
     for (size_t index = 0; index < buffers.size(); ++index) {
         const auto &buffer = buffers[index];
         if (buffer->IsFrozen() &&
@@ -903,13 +906,16 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
             result.writtenBuffers.push_back(allocation);
         use.indirectEpoch = indirectEpoch;
     };
+    size_t maxBindings = 0;
     for (const auto &dispatch : dispatches) {
         if (!dispatch.kernel || !dispatch.kernel->m_host.SharesServicesWith(host))
             throw std::invalid_argument("Compute batch kernels must belong to its host");
+        maxBindings = std::max(maxBindings, dispatch.buffers.size() + dispatch.indirectArguments.has_value());
         useKernel(dispatch.kernel);
     }
 
     std::vector<AllocationUse *> bindings;
+    bindings.reserve(maxBindings);
     bool followsBlock = false;
     const auto appendInline = [&](ComputeDispatchDesc &dispatch) {
         auto prepared = dispatch.kernel->CaptureDispatch(
@@ -2895,8 +2901,10 @@ void ComputeWorkInstance::AppendDispatches(std::vector<ComputeDispatchDesc> &dis
         if (operation.indirectArguments)
             dispatch.indirectArguments = ComputeIndirectArguments{m_buffers[operation.indirectArguments->slot],
                                                                   operation.indirectArguments->offset};
+        const size_t storageCount = operation.bindings.size() + operation.indirectArguments.has_value();
         dispatch.buffers.reserve(operation.bindings.size());
-        dispatch.bufferAccesses.reserve(operation.bindings.size());
+        dispatch.bufferAccesses.reserve(storageCount);
+        dispatch.proof->reads.reserve(storageCount);
         for (uint32_t index = 0; index < operation.bindings.size(); ++index) {
             const auto &binding = operation.bindings[index];
             dispatch.buffers.push_back(m_buffers[binding.range.slot]);

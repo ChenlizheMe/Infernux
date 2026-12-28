@@ -11,14 +11,33 @@ using namespace detail;
 
 void InxPhyGpuStep::PrepareSceneFixedPipelines() const
 {
-    auto dispatches = m_substeps.begin;
-    dispatches.insert(dispatches.end(), m_substeps.continueWindow.begin(), m_substeps.continueWindow.end());
-    AppendFixedWork(dispatches, 0, HasContactReports(), m_controls.streams, BlocksForWorldCount(0));
-    AppendBodyPublication(dispatches, true);
-    // Initial poses do not execute the solver. Start reusable Fixed programs
-    // now, while each actual Fixed packet retains its own program prerequisites.
-    for (const auto &dispatch : dispatches)
-        (void)dispatch.kernel->TryPreparePipeline();
+    // Warm the fixed programs without materializing the solver's buffer
+    // bindings and range proofs for each substep. Fixed blocks capture them
+    // when the actual inputs and command streams are known.
+    const auto prepare = [](const auto &dispatch) {
+        if (dispatch.kernel)
+            (void)dispatch.kernel->TryPreparePipeline();
+    };
+    for (const auto &dispatch : m_substeps.begin)
+        prepare(dispatch);
+    for (const auto &dispatch : m_substeps.continueWindow)
+        prepare(dispatch);
+    prepare(m_substeps.advanceKinematics);
+    for (const auto &dispatch : m_work->GetRecipe().GetDispatches())
+        prepare(dispatch);
+    for (const auto &dispatch : m_reports.clear)
+        prepare(dispatch);
+    for (const auto &dispatch : m_reports.capture)
+        prepare(dispatch);
+    for (const auto &dispatch : m_reports.appendSwept)
+        prepare(dispatch);
+    if (m_substeps.count > 1 && (m_substeps.advanceKinematics.kernel || HasContactReports() || m_sceneJoints.state))
+        prepare(m_substeps.advance);
+    prepare(m_substeps.restoreJointReactions);
+    prepare(m_substeps.restore);
+    prepare(m_substeps.restoreKinematics);
+    prepare(m_substeps.clock);
+    prepare(m_controls.publishWithStatus.kernel ? m_controls.publishWithStatus : m_controls.publish);
 }
 
 void InxPhyGpuStep::PrepareInitialFixedBlock(bool hasCommands, bool reportContacts) const

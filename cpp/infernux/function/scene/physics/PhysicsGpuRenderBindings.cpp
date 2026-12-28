@@ -288,9 +288,9 @@ bool SameSnapshot(const Snapshot &a, const Snapshot &b)
     for (size_t i = 0; i < a.transforms.size(); ++i) {
         const auto &x = a.transforms[i];
         const auto &y = b.transforms[i];
-        if (x.identity != y.identity || x.reference.GetComponent() != y.reference.GetComponent() ||
-            x.actor != y.actor || x.bodyId != y.bodyId || x.parent != y.parent || x.world != y.world ||
-            x.scale != y.scale || x.authored != y.authored)
+        if (x.identity != y.identity || !x.reference.SameComponentIdentity(y.reference) || x.actor != y.actor ||
+            x.bodyId != y.bodyId || x.parent != y.parent || x.world != y.world || x.scale != y.scale ||
+            x.authored != y.authored)
             return false;
         // An independent actor gets its pose from accepted device state, not
         // from the last lazily materialized CPU local position/rotation.
@@ -300,9 +300,8 @@ bool SameSnapshot(const Snapshot &a, const Snapshot &b)
     for (size_t i = 0; i < a.renderers.size(); ++i) {
         const auto &x = a.renderers[i];
         const auto &y = b.renderers[i];
-        if (x.identity != y.identity || x.reference.GetComponent() != y.reference.GetComponent() ||
-            x.transform != y.transform || x.pivot != y.pivot || x.boundsMin != y.boundsMin ||
-            x.boundsMax != y.boundsMax)
+        if (x.identity != y.identity || !x.reference.SameComponentIdentity(y.reference) || x.transform != y.transform ||
+            x.pivot != y.pivot || x.boundsMin != y.boundsMin || x.boundsMax != y.boundsMax)
             return false;
     }
     return true;
@@ -310,12 +309,24 @@ bool SameSnapshot(const Snapshot &a, const Snapshot &b)
 
 struct HierarchyComparison
 {
-    PhysicsGpuRenderBindings::SnapshotPtr previous;
-    std::unordered_map<uint64_t, bool> values;
-    std::vector<uint64_t> path;
-
-    bool Matches(const Snapshot &current, uint32_t oldIndex, uint32_t currentIndex)
+    struct Match
     {
+        uint32_t previous = NoNode;
+        bool equal = false;
+    };
+    PhysicsGpuRenderBindings::SnapshotPtr previous;
+    std::vector<Match> values;
+    std::vector<std::pair<uint32_t, uint32_t>> path;
+
+    bool Matches(const PhysicsGpuRenderBindings::SnapshotPtr &oldSnapshot, const Snapshot &current, uint32_t oldIndex,
+                 uint32_t currentIndex)
+    {
+        // Each new node has one parent. Keep the last exact pair for each
+        // node, including the previous index so a reparent cannot share a hit.
+        if (previous != oldSnapshot) {
+            previous = oldSnapshot;
+            values.assign(current.transforms.size(), Match{});
+        }
         path.clear();
         bool same;
         for (;;) {
@@ -323,17 +334,17 @@ struct HierarchyComparison
                 same = oldIndex == currentIndex;
                 break;
             }
-            const uint64_t pair = (uint64_t(oldIndex) << 32) | currentIndex;
-            if (const auto found = values.find(pair); found != values.end()) {
-                same = found->second;
+            const auto &cached = values[currentIndex];
+            if (cached.previous == oldIndex) {
+                same = cached.equal;
                 break;
             }
-            path.push_back(pair);
+            path.emplace_back(currentIndex, oldIndex);
             const auto &old = previous->transforms[oldIndex];
             const auto &next = current.transforms[currentIndex];
             // Continuity compares native identities, lifetime references and
             // scene/parent membership only, independently of authored poses.
-            if (old.identity != next.identity || old.reference.GetComponent() != next.reference.GetComponent() ||
+            if (old.identity != next.identity || !old.reference.SameComponentIdentity(next.reference) ||
                 old.world != next.world) {
                 same = false;
                 break;
@@ -341,8 +352,8 @@ struct HierarchyComparison
             oldIndex = old.parent;
             currentIndex = next.parent;
         }
-        for (const auto pair : path)
-            values.emplace(pair, same);
+        for (const auto &[index, prior] : path)
+            values[index] = {prior, same};
         return same;
     }
 };
@@ -421,6 +432,7 @@ struct PhysicsGpuRenderBindings::Impl
         bool hasActor = false;
     };
     std::vector<CaptureTransformSlot> captureSlots;
+    std::vector<Transform *> ancestryPath;
     std::vector<const GameObject *> activePath;
     uint32_t captureStamp = 0;
 
@@ -497,63 +509,14 @@ PhysicsGpuRenderBindings::Capture(RuntimeWorld &world, uint64_t bodyIdentityRevi
     const uint64_t currentRendererVersion = manager.GetMeshRendererVersion();
     const uint64_t currentContentRevision = manager.GetRenderMeshMaterialRevision();
     m_impl->BeginHierarchy();
-    // Fast linear verification before allocating hash maps: camera/UI transform edits and
-    // active frame caches bump global transform serials without touching physics-driven hierarchies.
-    if (m_impl->published && m_impl->published->bodyIdentityRevision == bodyIdentityRevision &&
-        m_impl->published->lifetime == m_impl->lifetime && m_impl->published->continuity == m_impl->continuity) {
-        const auto &pub = *m_impl->published;
-        const auto validHierarchy = CurrentHierarchy(pub);
-        bool hierarchyIntact =
-            std::all_of(validHierarchy.begin(), validHierarchy.end(), [](uint8_t v) { return v != 0; });
-        if (hierarchyIntact && pub.meshRendererVersion == currentRendererVersion &&
-            pub.renderContentRevision == currentContentRevision && m_impl->entries.size() == pub.renderers.size()) {
-            return m_impl->published;
-        }
-        if (hierarchyIntact) {
-            size_t matchedRenderers = 0;
-            for (auto *renderer : renderers) {
-                if (!renderer || !renderer->IsEnabled())
-                    continue;
-                auto *object = renderer->GetGameObject();
-                if (!object || !object->GetScene() || object->GetScene()->GetRuntimeWorld() != &world ||
-                    !m_impl->IsActive(object) || renderer->RequiresCpuPoseForGeometry())
-                    continue;
-                const auto &pose = renderer->GetPoseBuffer();
-                if (pose && pose != m_impl->source)
-                    continue;
-                if (matchedRenderers >= pub.renderers.size()) {
-                    hierarchyIntact = false;
-                    break;
-                }
-                const auto &r = pub.renderers[matchedRenderers];
-                const auto pivot = renderer->GetSubmeshIndex() >= 0 ? renderer->GetMeshPivotOffset() : glm::vec3(0);
-                if (r.identity != renderer || r.reference.GetComponent() != renderer || r.pivot != pivot ||
-                    r.boundsMin != renderer->GetLocalBoundsMin() || r.boundsMax != renderer->GetLocalBoundsMax()) {
-                    hierarchyIntact = false;
-                    break;
-                }
-                ++matchedRenderers;
-            }
-            if (hierarchyIntact && matchedRenderers == pub.renderers.size())
-                return m_impl->published;
-        }
-    }
-    auto snapshot = std::make_shared<Snapshot>();
-    snapshot->continuity = m_impl->continuity;
-    snapshot->bodyIdentityRevision = bodyIdentityRevision;
-    snapshot->meshRendererVersion = currentRendererVersion;
-    snapshot->renderContentRevision = currentContentRevision;
-    snapshot->lifetime = m_impl->lifetime;
     auto &transforms = TransformECSStore::Instance();
     auto &physics = PhysicsECSStore::Instance();
     const size_t requiredSlots = transforms.Capacity() + 64u;
     if (m_impl->captureSlots.size() < requiredSlots)
         m_impl->captureSlots.resize(requiredSlots);
     const uint32_t stamp = m_impl->captureStamp;
-    std::vector<Transform *> path;
-    path.reserve(16);
-    snapshot->renderers.reserve(renderers.size());
-    snapshot->transforms.reserve(m_impl->entries.size());
+    auto &path = m_impl->ancestryPath;
+
     const auto captureAncestry = [&](Transform *transform) -> Impl::CaptureTransformSlot & {
         path.clear();
         auto *ancestor = transform;
@@ -578,6 +541,56 @@ PhysicsGpuRenderBindings::Capture(RuntimeWorld &world, uint64_t bodyIdentityRevi
         }
         return m_impl->Slot(transform);
     };
+    // Fast linear verification before allocating hash maps: camera/UI transform edits and
+    // active frame caches bump global transform serials without touching physics-driven hierarchies.
+    if (m_impl->published && m_impl->published->bodyIdentityRevision == bodyIdentityRevision &&
+        m_impl->published->lifetime == m_impl->lifetime && m_impl->published->continuity == m_impl->continuity) {
+        const auto &pub = *m_impl->published;
+        const auto validHierarchy = CurrentHierarchy(pub);
+        bool hierarchyIntact =
+            std::all_of(validHierarchy.begin(), validHierarchy.end(), [](uint8_t v) { return v != 0; });
+        if (hierarchyIntact && pub.meshRendererVersion == currentRendererVersion &&
+            pub.renderContentRevision == currentContentRevision && m_impl->entries.size() == pub.renderers.size()) {
+            return m_impl->published;
+        }
+        if (hierarchyIntact) {
+            size_t matchedRenderers = 0;
+            for (auto *renderer : renderers) {
+                if (!renderer || !renderer->IsEnabled())
+                    continue;
+                auto *object = renderer->GetGameObject();
+                if (!object || !object->GetScene() || object->GetScene()->GetRuntimeWorld() != &world ||
+                    !m_impl->IsActive(object) || renderer->RequiresCpuPoseForGeometry())
+                    continue;
+                const auto &pose = renderer->GetPoseBuffer();
+                if ((pose && pose != m_impl->source) || !captureAncestry(object->GetTransform()).hasActor)
+                    continue;
+                if (matchedRenderers >= pub.renderers.size()) {
+                    hierarchyIntact = false;
+                    break;
+                }
+                const auto &r = pub.renderers[matchedRenderers];
+                const auto pivot = renderer->GetSubmeshIndex() >= 0 ? renderer->GetMeshPivotOffset() : glm::vec3(0);
+                if (r.identity != renderer || pub.transforms[r.transform].identity != object->GetTransform() ||
+                    r.reference.GetComponent() != renderer || r.pivot != pivot ||
+                    r.boundsMin != renderer->GetLocalBoundsMin() || r.boundsMax != renderer->GetLocalBoundsMax()) {
+                    hierarchyIntact = false;
+                    break;
+                }
+                ++matchedRenderers;
+            }
+            if (hierarchyIntact && matchedRenderers == pub.renderers.size())
+                return m_impl->published;
+        }
+    }
+    auto snapshot = std::make_shared<Snapshot>();
+    snapshot->continuity = m_impl->continuity;
+    snapshot->bodyIdentityRevision = bodyIdentityRevision;
+    snapshot->meshRendererVersion = currentRendererVersion;
+    snapshot->renderContentRevision = currentContentRevision;
+    snapshot->lifetime = m_impl->lifetime;
+    snapshot->renderers.reserve(renderers.size());
+    snapshot->transforms.reserve(m_impl->entries.size());
     const auto captureTransform = [&](Transform *transform) -> uint32_t {
         path.clear();
         uint32_t parentIndex = NoNode;
@@ -672,11 +685,11 @@ PhysicsGpuRenderBindings::Prepared PhysicsGpuRenderBindings::Prepare(SnapshotPtr
     for (const auto &transform : captured.transforms)
         actors.push_back(transform.bodyId == UINT32_MAX ? std::nullopt : resolve(transform.actor, transform.bodyId));
     std::vector<uint32_t> nodeIndices(captured.transforms.size(), NoNode);
+    uint32_t nodeCount = 0;
     for (size_t i = 0; i < actors.size(); ++i)
-        if (actors[i]) {
-            nodeIndices[i] = static_cast<uint32_t>(prepared.poses.nodes.size());
-            prepared.poses.nodes.emplace_back();
-        }
+        if (actors[i])
+            nodeIndices[i] = nodeCount++;
+    prepared.poses.nodes.resize(nodeCount);
     struct OrdinaryChain
     {
         uint32_t root = NoNode;
@@ -714,6 +727,18 @@ PhysicsGpuRenderBindings::Prepared PhysicsGpuRenderBindings::Prepare(SnapshotPtr
             chain.rotation = Multiply(parent.rotation, transform.rotation);
         }
     }
+    // Match the allocation to the device buffer bucket. Ordinary children can
+    // greatly outnumber actor nodes and some roots may be unresolved.
+    const size_t activeBindings =
+        std::count_if(captured.renderers.begin(), captured.renderers.end(),
+                      [&](const auto &renderer) { return chains[renderer.transform].root != NoNode; });
+    constexpr size_t kBindingBucket = 256u;
+    constexpr size_t maxSafeBindings = UINT32_MAX / 16u;
+    const size_t paddedBindings = activeBindings <= maxSafeBindings - kBindingBucket
+                                      ? (activeBindings + (kBindingBucket - 1u)) & ~(kBindingBucket - 1u)
+                                      : activeBindings;
+    prepared.targets.reserve(activeBindings);
+    prepared.poses.bindings.reserve(paddedBindings);
     for (size_t i = 0; i < captured.renderers.size(); ++i) {
         const auto &renderer = captured.renderers[i];
         const auto &chain = chains[renderer.transform];
@@ -733,25 +758,17 @@ PhysicsGpuRenderBindings::Prepared PhysicsGpuRenderBindings::Prepare(SnapshotPtr
         prepared.targets.push_back(
             {i, captured.transforms[root].actor, actors[root]->id, Continuity(captured, actors[root]->id)});
     }
-    if (!prepared.poses.bindings.empty() && !prepared.poses.nodes.empty()) {
+    if (paddedBindings > activeBindings) {
         // Bucket pose binding capacity in multiples of 256 so incremental runtime
         // debris spawns keep the shared RenderPoseBuffer and ring storage invariant,
         // rebinding only newly added renderers instead of all existing renderers.
-        constexpr size_t kBindingBucket = 256u;
-        const size_t activeBindings = prepared.poses.bindings.size();
-        const size_t maxSafeBindings = UINT32_MAX / 16u;
-        if (activeBindings <= maxSafeBindings - kBindingBucket) {
-            const size_t paddedBindings = (activeBindings + (kBindingBucket - 1u)) & ~(kBindingBucket - 1u);
-            if (paddedBindings > activeBindings) {
-                physics::gpu_render::PoseBinding padBinding{};
-                padBinding.nodeIndex = {0u, 0u, 0u, 0u};
-                padBinding.objectLocal0 = {1.0f, 0.0f, 0.0f, 0.0f};
-                padBinding.objectLocal1 = {0.0f, 1.0f, 0.0f, 0.0f};
-                padBinding.objectLocal2 = {0.0f, 0.0f, 1.0f, 0.0f};
-                padBinding.objectLocal3 = {0.0f, 0.0f, 0.0f, 1.0f};
-                prepared.poses.bindings.resize(paddedBindings, padBinding);
-            }
-        }
+        physics::gpu_render::PoseBinding padBinding{};
+        padBinding.nodeIndex = {0u, 0u, 0u, 0u};
+        padBinding.objectLocal0 = {1.0f, 0.0f, 0.0f, 0.0f};
+        padBinding.objectLocal1 = {0.0f, 1.0f, 0.0f, 0.0f};
+        padBinding.objectLocal2 = {0.0f, 0.0f, 1.0f, 0.0f};
+        padBinding.objectLocal3 = {0.0f, 0.0f, 0.0f, 1.0f};
+        prepared.poses.bindings.resize(paddedBindings, padBinding);
     }
     return prepared;
 }
@@ -830,7 +847,7 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
     auto &physics = PhysicsECSStore::Instance();
     const auto currentHierarchy = CurrentHierarchy(snapshot);
     m_impl->BeginHierarchy();
-    std::unordered_map<const Snapshot *, HierarchyComparison> hierarchyComparisons;
+    HierarchyComparison comparison;
     struct PendingBinding
     {
         uint32_t output;
@@ -858,7 +875,7 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
             continue;
         }
         auto found = m_impl->entries.find(renderer);
-        if (found != m_impl->entries.end() && found->second.reference.GetComponent() != renderer)
+        if (found != m_impl->entries.end() && !found->second.reference.SameComponentIdentity(captured.reference))
             found = m_impl->entries.end();
         const auto &current = renderer->GetPoseBuffer();
         if (current && (found == m_impl->entries.end() || current != found->second.source))
@@ -930,10 +947,7 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
                       entry.bodyId != target.bodyId || entry.bodyContinuity != target.continuity ||
                       current != entry.source;
         if (!rebind && entry.snapshot != prepared.snapshot) {
-            auto &comparison = hierarchyComparisons[entry.snapshot.get()];
-            if (!comparison.previous)
-                comparison.previous = entry.snapshot;
-            rebind = !comparison.Matches(snapshot, entry.transform, captured.transform);
+            rebind = !comparison.Matches(entry.snapshot, snapshot, entry.transform, captured.transform);
         }
         entry.source = source;
         entry.reference = captured.reference;
