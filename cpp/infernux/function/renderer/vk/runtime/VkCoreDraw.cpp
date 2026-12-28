@@ -1443,9 +1443,8 @@ void InxVkCoreModular::DrawSceneFiltered(
     VkPipeline currentPipeline = VK_NULL_HANDLE;
     VkPipelineLayout currentLayout = VK_NULL_HANDLE;
     VkDescriptorSet currentDescriptorSet = VK_NULL_HANDLE;
-    VkPipelineLayout perViewLayout = VK_NULL_HANDLE;
     VkDescriptorSet currentGlobalsSet = VK_NULL_HANDLE;
-    VkPipelineLayout globalsPipelineLayout = VK_NULL_HANDLE;
+    VkDescriptorSet currentBindlessSet = VK_NULL_HANDLE;
     InxMaterial *currentMaterialRaw = nullptr;
     VkBuffer currentVertexBuffer = VK_NULL_HANDLE;
     VkBuffer currentIndexBuffer = VK_NULL_HANDLE;
@@ -1680,7 +1679,15 @@ void InxVkCoreModular::DrawSceneFiltered(
                 indirectArguments = device.Resolve(gpu.Arguments());
             }
             const VkDeviceSize offset = gpu.VisibleByteOffset(first.visibilityBatch);
-            vkCmdBindVertexBuffers(cmdBuf, MeshVisibleInstanceBuffer, 1, &visibleInstances, &offset);
+            // The visible-instance stream follows the mesh stream. When both
+            // change, record them together without changing either byte offset.
+            static_assert(MeshVisibleInstanceBuffer == 1);
+            const uint32_t firstBinding = first.vertexBuf == currentVertexBuffer ? 1u : 0u;
+            const VkBuffer buffers[] = {first.vertexBuf, visibleInstances};
+            const VkDeviceSize offsets[] = {0, offset};
+            vkCmdBindVertexBuffers(cmdBuf, firstBinding, 2 - firstBinding, buffers + firstBinding,
+                                   offsets + firstBinding);
+            currentVertexBuffer = first.vertexBuf;
             vkCmdDrawIndexedIndirect(cmdBuf, indirectArguments,
                                      VkDeviceSize(first.visibilityBatch) * SceneMeshVisibilityFrame::ArgumentStride, 1,
                                      SceneMeshVisibilityFrame::ArgumentStride);
@@ -1848,7 +1855,6 @@ void InxVkCoreModular::DrawSceneFiltered(
 
         if (matRaw != currentMaterialRaw) {
             currentMaterialRaw = matRaw;
-            currentLayout = VK_NULL_HANDLE;
             currentDescriptorSet = VK_NULL_HANDLE;
         }
 
@@ -1883,31 +1889,11 @@ void InxVkCoreModular::DrawSceneFiltered(
                 }
             }
 
-            vkdebug::CmdBindDescriptorSetsTracked("VkCoreDraw.DrawSceneFiltered.Set0", cmdBuf,
-                                                  VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSet,
-                                                  0, nullptr);
-            currentDescriptorSet = descriptorSet;
-            currentLayout = pipelineLayout;
-
-            // A set 0 rebind with the same pipeline layout leaves the view
-            // descriptor set bound across material changes.
-            const bool viewLayoutChanged = perViewLayout != pipelineLayout;
-            perViewLayout = pipelineLayout;
-
-            if (viewLayoutChanged && program && program->HasDeclaredDescriptorSet(1)) {
-                vkdebug::CmdBindDescriptorSetsTracked("VkCoreDraw.DrawSceneFiltered.Set1", cmdBuf,
-                                                      VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 1, 1,
-                                                      &perViewDescriptorSet, 0, nullptr);
-            }
-
-            // Bindless material shaders opt into the canonical device-global
-            // texture table at set 3. Existing bounded and preview/special
-            // shaders do not declare this set and therefore keep their old
-            // descriptor path unchanged.
-            if (program && program->UsesBindlessTextureABI()) {
+            VkDescriptorSet bindlessSet = VK_NULL_HANDLE;
+            if (program->UsesBindlessTextureABI()) {
                 auto &rhiDevice = m_backend.Device().GetRhiDevice();
                 const auto bindlessBinding = rhiDevice.GetBindlessTextureTableBinding();
-                const VkDescriptorSet bindlessSet = rhiDevice.Resolve(bindlessBinding.group);
+                bindlessSet = rhiDevice.Resolve(bindlessBinding.group);
                 if (bindlessSet == VK_NULL_HANDLE) {
                     static int missingBindlessSetErrorCount = 0;
                     if (missingBindlessSetErrorCount++ < 8) {
@@ -1918,36 +1904,53 @@ void InxVkCoreModular::DrawSceneFiltered(
                     currentDescriptorSet = VK_NULL_HANDLE;
                     currentLayout = VK_NULL_HANDLE;
                     continue;
-                } else {
-                    vkdebug::CmdBindDescriptorSetsTracked(
-                        "VkCoreDraw.DrawSceneFiltered.BindlessTextures", cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                        pipelineLayout, ShaderProgram::BindlessTextureSet, 1, &bindlessSet, 0, nullptr);
-
-                    const auto *textureIndices =
-                        m_materialPipelineManager.GetDescriptorManager().GetBindlessTextureIndices(descriptorSet);
-                    rhiDevice.MarkBindlessTexturesUsed(
-                        textureIndices && !textureIndices->empty() ? textureIndices->data() : nullptr,
-                        textureIndices ? textureIndices->size() : 0);
                 }
+                // Each material reads its own textures even when the device
+                // table stays bound across multiple draws.
+                const auto *indices =
+                    m_materialPipelineManager.GetDescriptorManager().GetBindlessTextureIndices(descriptorSet);
+                rhiDevice.MarkBindlessTexturesUsed(indices && !indices->empty() ? indices->data() : nullptr,
+                                                   indices ? indices->size() : 0);
             }
+
+            // On a layout switch bind only the contiguous declared prefix.
+            // Sparse shaders bind their remaining sets separately.
+            const bool layoutChanged = currentLayout != pipelineLayout;
+            const bool bindView = layoutChanged && program->HasDeclaredDescriptorSet(1);
+            const bool bindGlobals = bindView && program->HasDeclaredDescriptorSet(2);
+            const bool bindTable = bindlessSet && (layoutChanged || bindlessSet != currentBindlessSet);
+            const std::array sets = {descriptorSet, perViewDescriptorSet, poseGlobals, bindlessSet};
+            const uint32_t count = bindGlobals ? (bindTable ? 4u : 3u) : (bindView ? 2u : 1u);
+            vkdebug::CmdBindDescriptorSetsTracked("VkCoreDraw.DrawSceneFiltered.Material", cmdBuf,
+                                                  VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, count,
+                                                  sets.data(), 0, nullptr);
+            if (bindTable && !bindGlobals) {
+                vkdebug::CmdBindDescriptorSetsTracked("VkCoreDraw.DrawSceneFiltered.BindlessTextures", cmdBuf,
+                                                      VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
+                                                      ShaderProgram::BindlessTextureSet, 1, &bindlessSet, 0, nullptr);
+            }
+            if (layoutChanged)
+                currentGlobalsSet = bindGlobals ? poseGlobals : VK_NULL_HANDLE;
+            currentBindlessSet = bindlessSet;
+            currentDescriptorSet = descriptorSet;
+            currentLayout = pipelineLayout;
         }
 
-        if (program->HasDeclaredDescriptorSet(2) &&
-            (currentGlobalsSet != poseGlobals || globalsPipelineLayout != pipelineLayout)) {
+        if (currentGlobalsSet != poseGlobals && program->HasDeclaredDescriptorSet(2)) {
             vkdebug::CmdBindDescriptorSetsTracked("VkCoreDraw.DrawSceneFiltered.Set2", cmdBuf,
                                                   VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 2, 1, &poseGlobals,
                                                   0, nullptr);
             currentGlobalsSet = poseGlobals;
-            globalsPipelineLayout = pipelineLayout;
         }
 
         if (vb != currentVertexBuffer) {
             if (uploadReads)
                 uploadReads->Add(entry.vertexUpload, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT);
-            VkBuffer vertBuffers[] = {vb};
-            VkDeviceSize vbOffsets[] = {0};
-            vkCmdBindVertexBuffers(cmdBuf, 0, 1, vertBuffers, vbOffsets);
-            currentVertexBuffer = vb;
+            if (!indirect) {
+                const VkDeviceSize offset = 0;
+                vkCmdBindVertexBuffers(cmdBuf, 0, 1, &vb, &offset);
+                currentVertexBuffer = vb;
+            }
         }
         if (entry.indexBuf != currentIndexBuffer || entry.indexFormat != currentIndexFormat) {
             if (uploadReads)

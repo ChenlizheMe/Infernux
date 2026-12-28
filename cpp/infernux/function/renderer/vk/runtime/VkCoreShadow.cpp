@@ -901,9 +901,21 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
             const std::array descriptorSets = {batchShadowMaterialDescSet, cascadeDescSet, poseGlobals, bindlessSet};
             const uint32_t setCount = first.program->UsesBindlessTextureABI() ? 4u : 3u;
             if (layout != lastBoundLayout || setCount != lastBoundSetCount || descriptorSets != lastBoundSets) {
-                vkdebug::CmdBindDescriptorSetsTracked("VkCoreDraw.DrawShadowCasters.AllSets", cmdBuf,
-                                                      VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, setCount,
-                                                      descriptorSets.data(), 0, nullptr);
+                // The cascade and device table are constant for this view.
+                // A compatible material or pose switch only needs its changed set.
+                uint32_t firstSet = 0;
+                uint32_t count = setCount;
+                if (layout == lastBoundLayout && setCount == lastBoundSetCount) {
+                    if (descriptorSets[2] == lastBoundSets[2]) {
+                        count = 1;
+                    } else if (descriptorSets[0] == lastBoundSets[0]) {
+                        firstSet = 2;
+                        count = 1;
+                    }
+                }
+                vkdebug::CmdBindDescriptorSetsTracked("VkCoreDraw.DrawShadowCasters", cmdBuf,
+                                                      VK_PIPELINE_BIND_POINT_GRAPHICS, layout, firstSet, count,
+                                                      descriptorSets.data() + firstSet, 0, nullptr);
                 lastBoundLayout = layout;
                 lastBoundSetCount = setCount;
                 lastBoundSets = descriptorSets;
