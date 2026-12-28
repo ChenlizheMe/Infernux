@@ -5,6 +5,8 @@
 
 #include <functional>
 #include <memory>
+#include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace infernux
@@ -74,8 +76,9 @@ class SceneRenderExtractor final
     bool CaptureMeshPublications(RenderWorldFrame &frame);
     void CaptureMaterialPublications(RenderWorldFrame &frame);
     void CaptureLighting(RenderWorldFrame &frame);
+    enum class Source { Editor, CameraPreview, Runtime };
     size_t ExtractSourceFrame(RenderWorldSnapshot &publication, Camera *primary, uint64_t worldId,
-                              uint64_t completedWorldFrame, uint64_t simulationEpoch, bool includeEditorView,
+                              uint64_t completedWorldFrame, uint64_t simulationEpoch, Source sourceKind,
                               PausedAuthorProvenance pausedAuthor = {});
     void SortRenderables(RenderWorldFrame &frame);
     void UpdateCachedRenderableTransforms(RenderWorldFrame &frame);
@@ -97,6 +100,8 @@ class SceneRenderExtractor final
     uint64_t m_observedMeshBufferDirtyRevision = 0;
     std::vector<size_t> m_nonPoseRenderableIndices;
     std::vector<std::shared_ptr<InxMaterial>> m_cachedUniqueMaterials;
+    std::vector<std::string> m_observedMaterialKeys;
+    std::unordered_set<std::string> m_observedMaterialAssets;
     uint64_t m_cachedMaterialListStructure = 0;
     uint64_t m_cachedMaterialListContent = 0;
     uint64_t m_poseRevision = 0;

@@ -127,9 +127,38 @@ int main()
     auto stalePublication = std::make_shared<const TextureGpuView>(
         "ordered-texture", 2, TextureHandle{7, 1}, TextureViewHandle{8, 1}, SamplerHandle{9, 1}, 64, publicationOwner);
     TextureGpuViewSlot orderedSlot("ordered-texture");
+    assert(orderedSlot.IsCurrent({}));
+    assert(!orderedSlot.IsCurrent(firstPublication));
+    orderedSlot.RequestRevision(3);
+    assert(orderedSlot.NeedsRefresh());
     assert(orderedSlot.TryPublish(firstPublication));
     assert(!orderedSlot.TryPublish(stalePublication));
     assert(orderedSlot.Acquire() == firstPublication);
+    assert(orderedSlot.IsCurrent(firstPublication));
+    assert(!orderedSlot.NeedsRefresh());
+
+    // A request alone leaves descriptors valid. Recreating the GPU view at
+    // the same revision must invalidate them, even with identical handles.
+    orderedSlot.RequestRevision(4);
+    assert(orderedSlot.NeedsRefresh());
+    assert(orderedSlot.IsCurrent(firstPublication));
+    auto recreated = std::make_shared<const TextureGpuView>(
+        "ordered-texture", 3, TextureHandle{4, 1}, TextureViewHandle{5, 1}, SamplerHandle{6, 1}, 64, publicationOwner);
+    std::shared_ptr<const TextureGpuView> previous;
+    assert(orderedSlot.TryPublish(recreated, &previous));
+    assert(previous == firstPublication && !orderedSlot.IsCurrent(previous));
+    assert(orderedSlot.IsCurrent(recreated) && orderedSlot.NeedsRefresh());
+
+    // Competing same-revision writers must leave ownership and identity in sync.
+    auto publish = [&](const auto &next) {
+        for (int i = 0; i < 1000; ++i)
+            assert(orderedSlot.TryPublish(next));
+    };
+    std::thread writerA(publish, firstPublication);
+    std::thread writerB(publish, recreated);
+    writerA.join();
+    writerB.join();
+    assert(orderedSlot.IsCurrent(orderedSlot.Acquire()));
 
     PortableCaps boundedState;
     PortableCaps bindlessState = boundedState;

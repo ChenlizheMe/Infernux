@@ -107,7 +107,7 @@ bool HasNewTexturePublications(const MaterialDescriptorSet &descriptor)
 {
     return std::any_of(descriptor.textureBindings.begin(), descriptor.textureBindings.end(), [](const auto &entry) {
         const auto &binding = entry.second;
-        return binding.gpuSlot && binding.gpuSlot->Acquire() != binding.gpuView;
+        return binding.gpuSlot && !binding.gpuSlot->IsCurrent(binding.gpuView);
     });
 }
 

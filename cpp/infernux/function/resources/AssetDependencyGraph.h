@@ -90,6 +90,9 @@ class AssetDependencyGraph
     [[nodiscard]] INFERNUX_ASSET_RUNTIME_API uint64_t GetAssetGeneration() const;
 
     INFERNUX_ASSET_RUNTIME_API void AddRuntimeDependency(const std::string &objectGuid, const std::string &assetGuid);
+    /// Replace a runtime owner's subscriptions without detaching unchanged edges.
+    INFERNUX_ASSET_RUNTIME_API void SetRuntimeDependencies(const std::string &objectGuid,
+                                                          const std::unordered_set<std::string> &assetGuids);
     INFERNUX_ASSET_RUNTIME_API void RemoveRuntimeDependency(const std::string &objectGuid,
                                                             const std::string &assetGuid);
     INFERNUX_ASSET_RUNTIME_API void ClearRuntimeDependenciesOf(const std::string &objectGuid);

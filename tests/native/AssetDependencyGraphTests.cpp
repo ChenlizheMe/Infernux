@@ -55,6 +55,31 @@ int main()
         graph.Clear();
         Require(graph.GetContentRevision("mesh") == 1, "new engine retained prior content revisions");
 
+        // A World replaces its mesh subscriptions before observing this frame's UI.
+        unsigned redraws = 0;
+        graph.SetRuntimeContentCallback("world", [&] { ++redraws; });
+        graph.SetRuntimeDependencies("world", {"shared", "old"});
+        graph.AddRuntimeDependency("world", "old-ui");
+        graph.AddRuntimeDependency("other", "old");
+        graph.SetRuntimeDependencies("world", {"shared", "new"});
+        graph.SetRuntimeDependencies("world", {"shared", "new"});
+        graph.AddRuntimeDependency("world", "ui");
+        Require(!graph.HasDependency("world", "old") && graph.HasDependency("other", "old"),
+                "replacing one owner's subscriptions changed a different owner");
+        Require(!graph.HasRuntimeDependents("old-ui"), "the previous frame's UI remained subscribed");
+        graph.PublishContentChange("old");
+        graph.PublishContentChange("old-ui");
+        Require(redraws == 0, "a removed subscription still triggered a redraw");
+        graph.PublishContentChange("shared");
+        graph.PublishContentChange("new");
+        graph.PublishContentChange("ui");
+        Require(redraws == 3, "a retained or new subscription missed a redraw");
+        graph.SetRuntimeDependencies("world", {});
+        Require(!graph.HasRuntimeDependents("new") && !graph.HasRuntimeDependents("shared") &&
+                    !graph.HasRuntimeDependents("ui"),
+                "empty replacement retained reverse edges");
+        graph.Clear();
+
         constexpr size_t userCount = 10'000;
         std::unordered_map<std::string, std::vector<std::string>> dependencies;
         dependencies.reserve(userCount);

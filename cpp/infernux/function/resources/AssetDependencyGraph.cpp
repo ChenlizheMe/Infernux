@@ -189,6 +189,42 @@ void AssetDependencyGraph::AddRuntimeDependency(const std::string &objectGuid, c
         m_runtimeDependents[assetGuid].insert(objectGuid);
 }
 
+void AssetDependencyGraph::SetRuntimeDependencies(const std::string &objectGuid,
+                                                  const std::unordered_set<std::string> &assetGuids)
+{
+    if (assetGuids.empty()) {
+        ClearRuntimeDependenciesOf(objectGuid);
+        return;
+    }
+    for (const auto &asset : assetGuids)
+        RequireEdge(objectGuid, asset);
+
+    const auto snapshot = GetAssetSnapshot();
+    std::lock_guard<std::mutex> lock(m_runtimeMutex);
+    if (snapshot->m_nodes.count(objectGuid) == 0)
+        m_contentRevisions.erase(objectGuid);
+    auto &current = m_runtimeDependencies[objectGuid];
+    // Keep both indexes consistent for content changes arriving during extraction.
+    for (auto it = current.begin(); it != current.end();) {
+        if (assetGuids.count(*it)) {
+            ++it;
+            continue;
+        }
+        const auto reverse = m_runtimeDependents.find(*it);
+        if (reverse != m_runtimeDependents.end()) {
+            reverse->second.erase(objectGuid);
+            if (reverse->second.empty())
+                m_runtimeDependents.erase(reverse);
+        }
+        it = current.erase(it);
+    }
+    if (current.size() == assetGuids.size())
+        return;
+    for (const auto &asset : assetGuids)
+        if (current.insert(asset).second)
+            m_runtimeDependents[asset].insert(objectGuid);
+}
+
 void AssetDependencyGraph::RemoveRuntimeDependency(const std::string &objectGuid, const std::string &assetGuid)
 {
     std::lock_guard<std::mutex> lock(m_runtimeMutex);

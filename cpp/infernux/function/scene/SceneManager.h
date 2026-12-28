@@ -203,7 +203,7 @@ class SceneManager
     void SyncDraggedTransforms(float motionDeltaTime, bool requestPresentation = true);
     void RequestPausedAuthorPresentation();
     void NotifyAuthorPresentationChanged(GameObject *owner = nullptr);
-    void BeginPresentationAssetObservation();
+    void BeginPresentationAssetObservation(const std::unordered_set<std::string> &materials);
     void ObservePresentationAsset(const std::string &guid);
     void PublishAuthoredTransformsToPhysics();
     void PublishPhysicsTransformsToRenderer() noexcept;

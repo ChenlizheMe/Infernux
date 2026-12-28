@@ -179,7 +179,8 @@ size_t SceneRenderExtractor::ExtractEditorFrame(RenderWorldSnapshot &world, bool
     // Scene View reads the authoring World's registries and skeleton poses,
     // independently of the runtime World that most recently executed.
     manager.PublishSkeletonPoses();
-    return ExtractSourceFrame(world, manager.GetEditorCameraController().GetCamera(), authoring.id, 0, 0, true);
+    return ExtractSourceFrame(world, manager.GetEditorCameraController().GetCamera(), authoring.id, 0, 0,
+                              Source::Editor);
 #endif
 }
 
@@ -231,14 +232,13 @@ size_t SceneRenderExtractor::ExtractCameraFrame(RenderWorldSnapshot &world, Came
     const WorldExecutionScope ownerScope(owner);
     SceneManager &manager = SceneManager::Instance();
     manager.PublishSkeletonPoses();
-    return ExtractSourceFrame(world, camera, owner->id, 0, 0, false);
+    return ExtractSourceFrame(world, camera, owner->id, 0, 0, Source::CameraPreview);
 }
 
 size_t SceneRenderExtractor::ExtractRuntimeFrame(RenderWorldSnapshot &publication, RuntimeWorld &world,
                                                  PausedAuthorProvenance pausedAuthor)
 {
     WorldExecutionScope scope(&world);
-    SceneManager::Instance().BeginPresentationAssetObservation();
     std::optional<PhysicsPresentationPoseReadScope> preparedReads;
     if (pausedAuthor.revision)
         preparedReads.emplace();
@@ -252,12 +252,12 @@ size_t SceneRenderExtractor::ExtractRuntimeFrame(RenderWorldSnapshot &publicatio
     // perform another simulation update or borrow a later Host's live state.
     return ExtractSourceFrame(publication, primary, world.id,
                               pausedAuthor.revision ? 0 : world.simulation.frameTime.frameCount,
-                              world.simulation.simulationEpoch, false, pausedAuthor);
+                              world.simulation.simulationEpoch, Source::Runtime, pausedAuthor);
 }
 
 size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication, Camera *primary, uint64_t worldId,
                                                 uint64_t completedWorldFrame, uint64_t simulationEpoch,
-                                                bool includeEditorView, PausedAuthorProvenance pausedAuthor)
+                                                Source sourceKind, PausedAuthorProvenance pausedAuthor)
 {
 #if INFERNUX_FRAME_PROFILE
     using Clock = std::chrono::high_resolution_clock;
@@ -275,10 +275,32 @@ size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication
                                       m_cachedMaterialListStructure == preStructure &&
                                       m_cachedMaterialListContent == preMeshMaterial &&
                                       m_sourceRoutingRevision == preRouting && !m_sceneSources.empty();
+    if (sourceKind == Source::Runtime) {
+        // Keys can change without a renderer list revision. Keep their order to
+        // detect remaps even when two material instances now share a GUID.
+        const size_t count = canReuseMaterialList ? m_cachedUniqueMaterials.size() : 0;
+        bool changed = m_observedMaterialKeys.size() != count;
+        m_observedMaterialKeys.resize(count);
+        for (size_t i = 0; i < count; ++i) {
+            const auto &key = m_cachedUniqueMaterials[i]->GetMaterialKey();
+            if (m_observedMaterialKeys[i] != key) {
+                m_observedMaterialKeys[i] = key;
+                changed = true;
+            }
+        }
+        if (changed) {
+            m_observedMaterialAssets.clear();
+            for (const auto &key : m_observedMaterialKeys)
+                if (!key.empty())
+                    m_observedMaterialAssets.insert(key);
+        }
+        manager.BeginPresentationAssetObservation(m_observedMaterialAssets);
+    }
     if (canReuseMaterialList) {
         for (const auto &material : m_cachedUniqueMaterials) {
             material->BindDependencyGraph(assetGraph);
-            manager.ObservePresentationAsset(material->GetMaterialKey());
+            if (sourceKind != Source::Runtime)
+                manager.ObservePresentationAsset(material->GetMaterialKey());
             if (prepareMaterial)
                 prepareMaterial(material);
         }
@@ -340,7 +362,7 @@ size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication
     const auto previous = publication.Acquire();
     RenderWorldFrame &frame = publication.BeginFrame(worldId, currentVersion);
     auto borrowedGeometry = std::move(frame.m_unchangedGeometryOwner);
-    CaptureViews(frame, primary, includeEditorView);
+    CaptureViews(frame, primary, sourceKind == Source::Editor);
     const auto *activeScene = manager.GetActiveScene();
     frame.m_activeSceneId = activeScene ? activeScene->GetWorldId() : 0;
     frame.m_activeSceneRevision = activeScene ? activeScene->GetTemporalDiscontinuityRevision() : 0;
@@ -956,7 +978,8 @@ void SceneRenderExtractor::CaptureMaterialPublications(RenderWorldFrame &frame)
             std::min(proxy.cache.drawCallStart + proxy.cache.drawCallCount, frame.m_drawCalls.drawCalls.size());
         for (size_t drawIndex = proxy.cache.drawCallStart; drawIndex < end; ++drawIndex) {
             auto &draw = frame.m_drawCalls.drawCalls[drawIndex];
-            draw.material = captureMaterial(renderer->GetEffectiveMaterial(draw.materialSlot));
+            draw.material = draw.materialSlot == 0 ? proxy.structural.renderMaterial
+                                                   : captureMaterial(renderer->GetEffectiveMaterial(draw.materialSlot));
             draw.parameterBlock = captureParameters(renderer->GetParameterBlock(draw.materialSlot));
         }
     }

@@ -622,14 +622,13 @@ void SceneManager::SetRuntimeFramePublicationCallbacks(std::function<bool(Runtim
     m_pausedAuthorPublication = std::move(pausedAuthor);
 }
 
-void SceneManager::BeginPresentationAssetObservation()
+void SceneManager::BeginPresentationAssetObservation(const std::unordered_set<std::string> &materials)
 {
     auto &world = CurrentWorld();
     const auto graph = AssetDependencyGraph::Current();
     if (!graph || !world.simulation.isPlaying)
         return;
     const auto owner = std::string("world-presentation:") + std::to_string(world.id);
-    graph->ClearRuntimeDependenciesOf(owner);
     graph->SetRuntimeContentCallback(owner, [weak = std::weak_ptr<RuntimeWorldHandle>(world.handle)] {
         const auto handle = weak.lock();
         if (!handle || handle->destroyRequested)
@@ -640,6 +639,7 @@ void SceneManager::BeginPresentationAssetObservation()
             manager.RequestPausedAuthorPresentation();
         }
     });
+    graph->SetRuntimeDependencies(owner, materials);
 }
 
 void SceneManager::ObservePresentationAsset(const std::string &guid)

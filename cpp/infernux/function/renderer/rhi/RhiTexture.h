@@ -345,7 +345,15 @@ class TextureGpuViewSlot final
 
     [[nodiscard]] std::shared_ptr<const TextureGpuView> Acquire() const noexcept
     {
-        return std::atomic_load_explicit(&m_current, std::memory_order_acquire);
+        std::lock_guard lock(m_publicationMutex);
+        return m_current;
+    }
+
+    /// A descriptor already pins its view. Compare identity without taking
+    /// ownership again, even when a reload reuses the same asset revision.
+    [[nodiscard]] bool IsCurrent(const std::shared_ptr<const TextureGpuView> &view) const noexcept
+    {
+        return m_identity.load(std::memory_order_acquire) == view.get();
     }
 
     void RequestRevision(uint64_t revision) noexcept
@@ -364,8 +372,10 @@ class TextureGpuViewSlot final
     [[nodiscard]] bool NeedsRefresh() const noexcept
     {
         const uint64_t requested = GetRequestedRevision();
-        const auto published = Acquire();
-        return requested != 0 && (!published || published->GetRevision() < requested);
+        if (requested == 0)
+            return false;
+        std::lock_guard lock(m_publicationMutex);
+        return !m_current || m_current->GetRevision() < requested;
     }
 
     [[nodiscard]] bool TryPublish(std::shared_ptr<const TextureGpuView> next,
@@ -374,22 +384,25 @@ class TextureGpuViewSlot final
         if (!next || !next->IsValid())
             return false;
         RequestRevision(next->GetRevision());
-        auto current = Acquire();
-        for (;;) {
-            if (current && next->GetRevision() < current->GetRevision())
+        {
+            std::lock_guard lock(m_publicationMutex);
+            if (m_current && next->GetRevision() < m_current->GetRevision())
                 return false;
-            if (std::atomic_compare_exchange_weak_explicit(&m_current, &current, next, std::memory_order_acq_rel,
-                                                           std::memory_order_acquire)) {
-                if (previous)
-                    *previous = std::move(current);
-                return true;
-            }
+            m_current.swap(next);
+            m_identity.store(m_current.get(), std::memory_order_release);
         }
+        // Release the displaced view (and potentially its device resources)
+        // only after dropping the slot lock.
+        if (previous)
+            *previous = std::move(next);
+        return true;
     }
 
   private:
     std::string m_key;
-    mutable std::shared_ptr<const TextureGpuView> m_current;
+    mutable std::mutex m_publicationMutex;
+    std::shared_ptr<const TextureGpuView> m_current;
+    std::atomic<const TextureGpuView *> m_identity{nullptr}; // Comparison only. Acquire pins the object.
     std::atomic<uint64_t> m_requestedRevision{0};
 };
 
