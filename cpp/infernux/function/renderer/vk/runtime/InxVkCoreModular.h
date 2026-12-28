@@ -1331,27 +1331,36 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
         }
     };
 
+    struct ResolvedMaterialPass
+    {
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+        ShaderProgramPublication program;
+        bool requiresMaterialBuffer = false;
+        bool descriptorVerifiedLive = false;
+
+        [[nodiscard]] bool IsValid() const noexcept
+        {
+            return pipeline != VK_NULL_HANDLE && layout != VK_NULL_HANDLE && descriptorSet != VK_NULL_HANDLE &&
+                   program != nullptr;
+        }
+    };
+
     struct MaterialPassResolutionCacheEntry
     {
         std::weak_ptr<InxMaterial> owner;
         MaterialPassPipelineDescriptor pipeline;
-        VkPipeline pipelineHandle = VK_NULL_HANDLE;
-        VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
-        VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
-        ShaderProgramPublication shaderProgram;
-        bool requiresMaterialBuffer = false;
-
-        [[nodiscard]] bool IsValid() const noexcept
-        {
-            return pipelineHandle != VK_NULL_HANDLE && pipelineLayout != VK_NULL_HANDLE &&
-                   descriptorSet != VK_NULL_HANDLE && shaderProgram != nullptr;
-        }
+        ResolvedMaterialPass resolved;
+        uint64_t verifiedRecording = 0;
+        uint64_t descriptorLeaseId = 0;
     };
 
     std::unordered_map<MaterialPassResolutionCacheKey, MaterialPassResolutionCacheEntry,
                        MaterialPassResolutionCacheKeyHash>
         m_materialPassResolutionCache;
     uint64_t m_materialPassResolutionCacheGeneration = 0;
+    uint64_t m_materialPassRecording = 0;
 
     // Texture cache (GPU textures keyed by name/GUID, thread-safe)
     vk::VulkanBindlessTextureTable m_bindlessTextureTable;

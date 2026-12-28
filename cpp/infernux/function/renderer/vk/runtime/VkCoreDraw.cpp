@@ -1452,29 +1452,12 @@ void InxVkCoreModular::DrawSceneFiltered(
     uint64_t issuedDraws = 0;
     auto *uploadReads = vk::SubmissionReadScope::Current(cmdBuf);
 
-    struct ResolvedMaterialPass
-    {
-        VkPipeline pipeline = VK_NULL_HANDLE;
-        VkPipelineLayout layout = VK_NULL_HANDLE;
-        VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
-        ShaderProgramPublication program;
-        bool requiresMaterialBuffer = false;
-        bool descriptorVerifiedLive = false;
+    // A recording borrows the existing pass entry. Rehashing the cache keeps
+    // references stable, and invalidating pipelines drops both shortcuts.
+    using MaterialNode = decltype(m_materialPassResolutionCache)::value_type;
+    std::array<const MaterialNode *, 2> previousMaterials{};
+    const auto recording = ++m_materialPassRecording;
 
-        [[nodiscard]] bool IsValid() const noexcept
-        {
-            return pipeline != VK_NULL_HANDLE && layout != VK_NULL_HANDLE && descriptorSet != VK_NULL_HANDLE &&
-                   program != nullptr;
-        }
-    };
-
-    std::array<std::unordered_map<const InxMaterial *, ResolvedMaterialPass>, 2> materialCaches;
-    // Draw count is not a useful estimate of unique materials. Reserving one
-    // hash bucket per instance wastes memory when renderers share a material.
-    const size_t expectedUniqueMaterials = std::min<size_t>(totalEligible, 256);
-    materialCaches[0].reserve(expectedUniqueMaterials);
-    if (meshVisibility)
-        materialCaches[1].reserve(expectedUniqueMaterials);
     size_t materialResolveCalls = 0;
     size_t materialCacheHits = 0;
     size_t materialUpdateCalls = 0;
@@ -1483,6 +1466,7 @@ void InxVkCoreModular::DrawSceneFiltered(
         const uint64_t publicationGeneration = m_materialPipelineManager.GetPipelinePublicationGeneration();
         if (m_materialPassResolutionCacheGeneration == publicationGeneration)
             return;
+        previousMaterials.fill(nullptr);
         ReleaseMaterialPassResolutionCache();
         m_materialPassResolutionCacheGeneration = publicationGeneration;
     };
@@ -1544,10 +1528,6 @@ void InxVkCoreModular::DrawSceneFiltered(
                 false};
     };
 
-    // Both local maps retain their nodes until this draw list finishes. A
-    // rehash preserves references, so draws can borrow programs directly.
-    using MaterialNode = std::unordered_map<const InxMaterial *, ResolvedMaterialPass>::value_type;
-    std::array<const MaterialNode *, 2> previousMaterials{};
     const ResolvedMaterialPass invalidMaterialPass{};
     const auto activePassHash = MaterialPassPipelineDescriptorHash{}(activePass);
     const auto resolveCachedMaterialPass = [&](const std::shared_ptr<InxMaterial> &owner,
@@ -1557,68 +1537,78 @@ void InxVkCoreModular::DrawSceneFiltered(
 
         syncPersistentMaterialPassCache();
         auto &previous = previousMaterials[visibleInstances];
-        if (previous && previous->first == owner.get()) {
+        if (previous && previous->first.material == owner.get()) {
             ++materialCacheHits;
-            return previous->second;
-        }
-        auto &resolvedMaterialCache = materialCaches[visibleInstances];
-        const auto cacheIt = resolvedMaterialCache.find(owner.get());
-        if (cacheIt != resolvedMaterialCache.end()) {
-            ++materialCacheHits;
-            previous = &*cacheIt;
-            return previous->second;
+            return previous->second.resolved;
         }
 
-        // Both sampled textures and storage buffers can publish another
-        // allocation without changing material properties. Resolve them before
-        // any draw in this list borrows the cached descriptor.
-        const bool propertiesChanged = owner->IsPropertiesDirty() ||
-                                       m_materialPipelineManager.HasPendingTextureProperties(owner->GetMaterialKey());
+        const MaterialPassResolutionCacheKey key{owner.get(), activePassHash, visibleInstances};
+        auto it = m_materialPassResolutionCache.find(key);
+        if (it != m_materialPassResolutionCache.end() && it->second.verifiedRecording == recording) {
+            ++materialCacheHits;
+            previous = &*it;
+            return it->second.resolved;
+        }
+
+        // Passes share the material's forward descriptor. Use its live handle
+        // for both liveness and texture publication checks on a cache hit.
+        bool refresh = owner->IsPropertiesDirty();
+        if (it != m_materialPassResolutionCache.end()) {
+            auto &cached = it->second;
+            if (!cached.owner.expired() && cached.pipeline == activePass && !owner->IsPipelineDirty()) {
+                const auto *descriptor = m_materialPipelineManager.GetDescriptorManager().FindLiveDescriptorSet(
+                    cached.resolved.descriptorSet);
+                if (descriptor && descriptor->isValid && cached.descriptorLeaseId != 0 &&
+                    cached.descriptorLeaseId == descriptor->descriptorLease.id) {
+                    refresh = refresh || descriptor->NeedsTextureRefresh();
+                    if (!refresh && owner->GetBuffers().empty()) {
+                        ++materialCacheHits;
+                        cached.resolved.descriptorVerifiedLive = true;
+                        cached.verifiedRecording = recording;
+                        previous = &*it;
+                        return cached.resolved;
+                    }
+                }
+            }
+        }
+
+        // Storage buffer allocations can change independently of material
+        // versions. Check them before reusing a pass with an unchanged handle.
         MaterialRenderData *forward = nullptr;
-        if (propertiesChanged || !owner->GetBuffers().empty()) {
+        if (refresh || !owner->GetBuffers().empty()) {
             forward = ResolveMeshMaterial(owner);
             if (!forward)
                 return invalidMaterialPass;
-            materialUpdateCalls += propertiesChanged;
+            materialUpdateCalls += refresh;
             syncPersistentMaterialPassCache();
-        }
-
-        const MaterialPassResolutionCacheKey persistentKey{owner.get(), activePassHash, visibleInstances};
-        const auto persistentIt = m_materialPassResolutionCache.find(persistentKey);
-        if (persistentIt != m_materialPassResolutionCache.end()) {
-            auto &cached = persistentIt->second;
-            const auto cachedOwner = cached.owner.lock();
-            const bool cacheUsable = cachedOwner && cachedOwner.get() == owner.get() && cached.pipeline == activePass &&
-                                     !owner->IsPipelineDirty() && cached.IsValid() &&
-                                     m_materialPipelineManager.IsDescriptorSetLive(cached.descriptorSet);
-            if (cacheUsable) {
-                ++materialCacheHits;
-                ResolvedMaterialPass resolved{cached.pipelineHandle,         cached.pipelineLayout,
-                                              cached.descriptorSet,          cached.shaderProgram,
-                                              cached.requiresMaterialBuffer, true};
-                previous = &*resolvedMaterialCache.emplace(owner.get(), std::move(resolved)).first;
-                return previous->second;
+            it = m_materialPassResolutionCache.find(key);
+            if (it != m_materialPassResolutionCache.end()) {
+                auto &cached = it->second;
+                if (!cached.owner.expired() && cached.pipeline == activePass && !owner->IsPipelineDirty() &&
+                    cached.resolved.descriptorSet == forward->descriptorSet && forward->materialDescSet &&
+                    cached.descriptorLeaseId == forward->materialDescSet->descriptorLease.id) {
+                    ++materialCacheHits;
+                    cached.resolved.descriptorVerifiedLive = true;
+                    cached.verifiedRecording = recording;
+                    previous = &*it;
+                    return cached.resolved;
+                }
             }
-            m_materialPassResolutionCache.erase(persistentIt);
         }
 
         ++materialResolveCalls;
         ResolvedMaterialPass resolved = resolveMaterialPass(owner, visibleInstances, forward);
-        if (resolved.IsValid()) {
-            resolved.descriptorVerifiedLive = m_materialPipelineManager.IsDescriptorSetLive(resolved.descriptorSet);
-            MaterialPassResolutionCacheEntry cached;
-            cached.owner = owner;
-            cached.pipeline = activePass;
-            cached.pipelineHandle = resolved.pipeline;
-            cached.pipelineLayout = resolved.layout;
-            cached.descriptorSet = resolved.descriptorSet;
-            cached.shaderProgram = resolved.program;
-            cached.requiresMaterialBuffer = resolved.requiresMaterialBuffer;
-            m_materialPassResolutionCache[persistentKey] = std::move(cached);
-            previous = &*resolvedMaterialCache.emplace(owner.get(), std::move(resolved)).first;
-            return previous->second;
-        }
-        return invalidMaterialPass;
+        if (!resolved.IsValid())
+            return invalidMaterialPass;
+        syncPersistentMaterialPassCache();
+        // Vulkan can reuse a retired handle for a different material between recordings.
+        const auto *descriptor =
+            m_materialPipelineManager.GetDescriptorManager().FindLiveDescriptorSet(resolved.descriptorSet);
+        resolved.descriptorVerifiedLive = descriptor != nullptr;
+        MaterialPassResolutionCacheEntry cached{owner, activePass, std::move(resolved), recording,
+                                                descriptor ? descriptor->descriptorLease.id : 0};
+        previous = &*m_materialPassResolutionCache.insert_or_assign(key, std::move(cached)).first;
+        return previous->second.resolved;
     };
 
     // Instance preparation can replace the shared streams. Resolve their

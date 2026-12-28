@@ -170,6 +170,7 @@ struct MaterialDescriptorSet
 
     bool isValid = false;
     bool hasPendingTextures = false;
+    [[nodiscard]] bool NeedsTextureRefresh() const;
     // At least one authored texture reference has no complete GPU binding.
     // This is distinct from `hasPendingTextures`: hard failures do not need a
     // per-frame retry, but dedicated draws must not expose the default white

@@ -1,9 +1,9 @@
 #include <SDL3/SDL.h>
-#include <function/renderer/vk/runtime/MaterialDescriptor.h>
 #include <function/renderer/rhi/RhiTexture.h>
-#include <function/renderer/vk/runtime/shader/ShaderProgram.h>
 #include <function/renderer/vk/VkDeviceContext.h>
 #include <function/renderer/vk/VulkanRhiDevice.h>
+#include <function/renderer/vk/runtime/MaterialDescriptor.h>
+#include <function/renderer/vk/runtime/shader/ShaderProgram.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <function/resources/ShaderAsset/SlangCompiler.h>
 #include <function/scene/SpriteRenderer.h>
@@ -244,9 +244,17 @@ int main()
         assert(ready && ready->textureBindings.at(slots.at("albedo_map")).gpuView == gpuViews[2]);
         assert(descriptors.GetOrCreateRendererDescriptorSet(selectedMaterial, program, selectedParameters) == ready);
         const auto previousDescriptor = ready->descriptorSet;
+        const auto previousLeaseId = ready->descriptorLease.id;
+        assert(descriptors.FindLiveDescriptorSet(previousDescriptor) == ready);
+        assert(!ready->NeedsTextureRefresh());
         assert(drawTextureSlot->TryPublish(gpuViews[3]));
+        assert(ready->NeedsTextureRefresh());
         auto *replaced = descriptors.GetOrCreateRendererDescriptorSet(selectedMaterial, program, selectedParameters);
         assert(replaced && replaced->descriptorSet != previousDescriptor);
+        assert(previousLeaseId != 0 && replaced->descriptorLease.id != 0);
+        assert(previousLeaseId != replaced->descriptorLease.id);
+        assert(!descriptors.FindLiveDescriptorSet(previousDescriptor));
+        assert(!replaced->NeedsTextureRefresh());
         assert(replaced->textureBindings.at(slots.at("albedo_map")).gpuView == gpuViews[3]);
         assert(ready->textureBindings.at(slots.at("albedo_map")).gpuView == gpuViews[2]);
         checkPairs(*ready);
@@ -319,6 +327,8 @@ int main()
     const auto check = [&](bool unresolved, bool pending, size_t iconView, size_t detailView) {
         assert(descriptors.HasUnresolvedExplicitTextureProperties(materialKey) == unresolved);
         assert(descriptors.HasPendingTextureProperties(materialKey) == pending);
+        assert(descriptors.FindLiveDescriptorSet(descriptor->descriptorSet) == descriptor);
+        assert(descriptor->NeedsTextureRefresh() == pending);
         assert(descriptor->textureBindings.at(iconSlot).gpuView == gpuViews[iconView]);
         assert(descriptor->textureBindings.at(detailSlot).gpuView == gpuViews[detailView]);
         assert(descriptor->textureBindings.at(iconSlot).resolvedExplicitTexture == (iconView != 0));

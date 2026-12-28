@@ -406,18 +406,85 @@ struct PhysicsGpuRenderBindings::Impl
 {
     struct Entry
     {
-        PhysicsTargetReference reference;
         std::shared_ptr<RenderPoseBuffer> source;
         PhysicsActorHandle actor;
         uint32_t bodyId = UINT32_MAX;
         uint64_t bodyContinuity = 0;
         uint64_t continuity = 0;
         SnapshotPtr snapshot;
-        uint32_t transform = NoNode;
+        size_t rendererIndex = 0;
         uint32_t element = NoNode;
         uint64_t coverage = 0;
+        Entry *next = nullptr;
+
+        const Snapshot::RendererValue &Renderer() const
+        {
+            return snapshot->renderers[rendererIndex];
+        }
     };
     std::unordered_map<MeshRenderer *, Entry> entries;
+    struct BodyBucket
+    {
+        Entry *first = nullptr;
+        Entry *last = nullptr;
+    };
+    std::vector<BodyBucket> retirement;
+    bool retiredSincePublication = false;
+
+    void InvalidateRetirement() noexcept
+    {
+        retirement.clear();
+        retiredSincePublication = false;
+    }
+
+    // A single body removal only needs a scan. Index the remaining bindings
+    // when retirements repeat between publications. Publish reserves the
+    // buckets before adding entries, so this noexcept path never allocates.
+    void RetireEntries(uint32_t bodyId) noexcept
+    {
+        if (entries.empty())
+            return;
+        if (!retiredSincePublication) {
+            retiredSincePublication = true;
+            for (auto it = entries.begin(); it != entries.end();) {
+                if (it->second.bodyId == bodyId) {
+                    ClearOwned(it->first, it->second);
+                    it = entries.erase(it);
+                } else
+                    ++it;
+            }
+            return;
+        }
+        if (retirement.empty()) {
+            retirement.resize(entries.size());
+            for (auto &[renderer, entry] : entries) {
+                auto &bucket = retirement[entry.bodyId % retirement.size()];
+                if (bucket.last)
+                    bucket.last->next = &entry;
+                else
+                    bucket.first = &entry;
+                entry.next = nullptr;
+                bucket.last = &entry;
+            }
+        }
+        auto &bucket = retirement[bodyId % retirement.size()];
+        Entry *previous = nullptr;
+        auto **link = &bucket.first;
+        while (*link) {
+            auto &entry = **link;
+            if (entry.bodyId != bodyId) {
+                previous = &entry;
+                link = &entry.next;
+                continue;
+            }
+            *link = entry.next;
+            if (bucket.last == &entry)
+                bucket.last = previous;
+            auto *renderer = entry.Renderer().identity;
+            ClearOwned(renderer, entry);
+            entries.erase(renderer);
+        }
+    }
     std::unordered_map<uint32_t, uint64_t> continuity;
     std::shared_ptr<RenderPoseBuffer> source;
     std::weak_ptr<const physics::inxphygpu::InxPhyGpuSceneLayout> preparedLayout;
@@ -463,7 +530,7 @@ struct PhysicsGpuRenderBindings::Impl
 
     static void ClearOwned(MeshRenderer *identity, const Entry &entry)
     {
-        if (entry.reference.GetComponent() == identity && identity->GetPoseBuffer() == entry.source)
+        if (entry.Renderer().reference.GetComponent() == identity && identity->GetPoseBuffer() == entry.source)
             identity->ClearPoseBuffer();
     }
 };
@@ -636,7 +703,7 @@ PhysicsGpuRenderBindings::Capture(RuntimeWorld &world, uint64_t bodyIdentityRevi
         if (source) {
             const auto existing = m_impl->entries.find(renderer);
             if (existing == m_impl->entries.end() || source != existing->second.source ||
-                existing->second.reference.GetComponent() != renderer)
+                existing->second.Renderer().reference.GetComponent() != renderer)
                 continue; // Explicit user/NN pose bindings have priority.
         }
         const auto transform = captureTransform(object->GetTransform());
@@ -876,7 +943,8 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
         if (inPlace ? state != NodeState::Active : !object->IsActiveInHierarchy())
             continue;
         auto found = m_impl->entries.find(renderer);
-        if (found != m_impl->entries.end() && !found->second.reference.SameComponentIdentity(captured.reference))
+        if (found != m_impl->entries.end() &&
+            !found->second.Renderer().reference.SameComponentIdentity(captured.reference))
             found = m_impl->entries.end();
         const auto &current = renderer->GetPoseBuffer();
         if (current && (found == m_impl->entries.end() || current != found->second.source))
@@ -904,6 +972,10 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
             pendingBindings.push_back({output, entry});
     }
     bool reboundAny = false;
+    if (retainedCount != m_impl->entries.size() || !pendingBindings.empty()) {
+        m_impl->InvalidateRetirement();
+        m_impl->retirement.reserve(targetCount);
+    }
     // Removed components and explicit replacement sources no longer belong
     // to the automatic publication. Clearing them cannot release a user source.
     if (retainedCount != m_impl->entries.size()) {
@@ -948,15 +1020,17 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
                       entry.bodyId != target.bodyId || entry.bodyContinuity != target.continuity ||
                       current != entry.source;
         if (!rebind && entry.snapshot != prepared.snapshot) {
-            rebind = !comparison.Matches(entry.snapshot, snapshot, entry.transform, captured.transform);
+            rebind = !comparison.Matches(entry.snapshot, snapshot, entry.Renderer().transform, captured.transform);
         }
-        entry.source = source;
-        entry.reference = captured.reference;
+        if (entry.source != source)
+            entry.source = source;
         entry.actor = target.actor;
         entry.bodyId = target.bodyId;
         entry.bodyContinuity = target.continuity;
-        entry.snapshot = prepared.snapshot;
-        entry.transform = captured.transform;
+        // The immutable snapshot already owns the generation-checked component reference.
+        if (entry.snapshot != prepared.snapshot)
+            entry.snapshot = prepared.snapshot;
+        entry.rendererIndex = target.renderer;
         entry.element = output;
         if (rebind) {
             entry.continuity = ++m_impl->nextContinuity;
@@ -981,13 +1055,7 @@ void PhysicsGpuRenderBindings::MarkDiscontinuity(uint32_t bodyId)
 
 void PhysicsGpuRenderBindings::RetireBody(uint32_t bodyId) noexcept
 {
-    for (auto it = m_impl->entries.begin(); it != m_impl->entries.end();) {
-        if (it->second.bodyId == bodyId) {
-            Impl::ClearOwned(it->first, it->second);
-            it = m_impl->entries.erase(it);
-        } else
-            ++it;
-    }
+    m_impl->RetireEntries(bodyId);
     m_impl->continuity.erase(bodyId);
     m_impl->prepared.reset();
     m_impl->preparedLayout.reset();
@@ -1002,6 +1070,7 @@ void PhysicsGpuRenderBindings::Clear() noexcept
     ++m_impl->lifetime;
     for (const auto &[renderer, entry] : m_impl->entries)
         Impl::ClearOwned(renderer, entry);
+    m_impl->InvalidateRetirement();
     m_impl->entries.clear();
     m_impl->previousTransformCount = 0;
     m_impl->continuity.clear();

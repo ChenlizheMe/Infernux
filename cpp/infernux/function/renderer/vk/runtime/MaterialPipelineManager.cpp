@@ -450,6 +450,7 @@ MaterialPipelineManager::GetOrCreatePassRenderData(std::shared_ptr<InxMaterial> 
 
         const VkPipeline stalePipeline = cached.pipeline;
         m_passRenderDataMap.erase(existing);
+        AdvancePipelinePublicationGeneration();
         RetirePipelineIfUnreferenced(stalePipeline);
     }
 

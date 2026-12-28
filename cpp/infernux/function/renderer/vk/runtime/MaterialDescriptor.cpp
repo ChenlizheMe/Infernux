@@ -1180,12 +1180,17 @@ bool MaterialDescriptorManager::UpdateMaterialProperties(const InxMaterial &mate
     return true;
 }
 
+bool MaterialDescriptorSet::NeedsTextureRefresh() const
+{
+    return hasPendingTextures || HasNewTexturePublications(*this);
+}
+
 bool MaterialDescriptorManager::HasPendingTextureProperties(const std::string &materialName) const
 {
     const auto it = m_descriptorSets.find(materialName);
     if (it == m_descriptorSets.end() || !it->second || !it->second->isValid)
         return false;
-    return it->second->hasPendingTextures || HasNewTexturePublications(*it->second);
+    return it->second->NeedsTextureRefresh();
 }
 
 bool MaterialDescriptorManager::HasUnresolvedExplicitTextureProperties(const std::string &materialName) const
