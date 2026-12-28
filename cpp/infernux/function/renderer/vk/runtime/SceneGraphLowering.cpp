@@ -52,11 +52,7 @@ void SceneRenderGraph::ValidateFullscreenHistories(const FullscreenProgram &prog
 {
     if (parameters.histories.empty())
         return;
-    const auto schema = nlohmann::json::parse(program.schema);
-    std::vector<std::string> inputNames;
-    for (const auto &input : schema.at("inputs"))
-        inputNames.push_back(input.at("name").get<std::string>());
-    ResolveGraphFullscreenSources(graph, pass, command, inputNames, parameters);
+    ResolveGraphFullscreenSources(graph, pass, command, program.Schema().inputNames, parameters);
 }
 
 // ---------------------------------------------------------------------------

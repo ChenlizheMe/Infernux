@@ -638,6 +638,7 @@ void SceneRenderGraph::RefreshMaterialTextureReads()
         const int minimum = skybox ? EngineConfig::Get().skyboxQueue : command->queueMin;
         const int maximum = skybox ? minimum : command->queueMax;
         const auto drawSet = skybox ? RenderDrawSet::Skybox : RenderDrawSet::Scene;
+        std::unordered_set<const InxMaterial *> visitedMaterials;
         const auto visit = [&](const DrawCall &draw, bool indirect = false) {
             if (!indirect && (!draw.frustumVisible || DrawSetForDomain(draw.identity.domain) != drawSet))
                 return;
@@ -654,6 +655,11 @@ void SceneRenderGraph::RefreshMaterialTextureReads()
             const auto &source = draw.material ? draw.material : material;
             if (!skybox && !SceneDrawMatchesSource(source->GetRenderQueue(), source->GetPassTag(), minimum, maximum,
                                                    command->passTag, overrideMaterial != nullptr))
+                return;
+            // Direct draws and indirect heads can reference the same immutable
+            // material hundreds of times. Only renderer buffers vary per draw.
+            // Apply the source filter first, since several sources can use one override.
+            if (!hasParameterBuffers && !visitedMaterials.insert(material.get()).second)
                 return;
             if (command->materialFilter != GraphMaterialFilter::All) {
                 const auto *committed = m_backend->vkCore->ResolveMeshMaterial(material);
@@ -702,6 +708,18 @@ void SceneRenderGraph::RefreshMaterialTextureReads()
     });
     bufferReads.erase(std::unique(bufferReads.begin(), bufferReads.end()), bufferReads.end());
     const bool bufferSourcesChanged = bufferReads != m_materialBufferReads;
+    // Frozen material buffers change owner whenever a new value is published.
+    // The sorted pass slots still identify the same graph reads. Require a
+    // rebind before drawing, even if two passes merely exchanged buffers.
+    // RebindImportedBuffers checks storage layout, aliases and queue ownership.
+    if (bufferSourcesChanged && m_graphBuilt && !m_needsRebuild && reads == m_materialTextureReads &&
+        std::equal(bufferReads.begin(), bufferReads.end(), m_materialBufferReads.begin(), m_materialBufferReads.end(),
+                   [](const auto &a, const auto &b) { return a.passName == b.passName; })) {
+        m_materialBufferReads = std::move(bufferReads);
+        m_graphBuilt = false;
+        ++m_resourceAccessRevision;
+        return;
+    }
     if (reads != m_materialTextureReads || bufferSourcesChanged) {
         // A pending asset can leave the old compiled graph in service. It can
         // keep running only while it covers every current sampled allocation.
@@ -735,7 +753,8 @@ rhi::QueueRole SceneRenderGraph::GraphBufferWriter(const rhi::ComputeBufferAlloc
 
 void SceneRenderGraph::BackendState::DeclareMaterialBufferReads(vk::PassBuilder &builder, const std::string &passName)
 {
-    for (const auto &read : owner.m_materialBufferReads) {
+    for (size_t index = 0; index < owner.m_materialBufferReads.size(); ++index) {
+        const auto &read = owner.m_materialBufferReads[index];
         if (read.passName != passName)
             continue;
         const auto &allocation = owner.m_computeBufferReads.at(read.buffer.get());
@@ -743,7 +762,7 @@ void SceneRenderGraph::BackendState::DeclareMaterialBufferReads(vk::PassBuilder 
             builder.ImportBuffer("__MaterialBuffer/" + passName, allocation->GetBuffer(), allocation->GetByteSize());
         if (!handle.IsValid())
             throw std::runtime_error("Material storage buffer could not be imported into the render graph");
-        materialBufferImports.emplace_back(handle, read.buffer.get());
+        materialBufferImports.emplace_back(handle, index);
         graphBindings->SetResourceInitialState(handle, rhi::TextureLayout::Undefined, rhi::Access::MemoryWrite,
                                                rhi::PipelineStage::AllCommands, GraphBufferWriter(*allocation));
         builder.ReadStorageBuffer(handle, rhi::PipelineStage::AllGraphics);
@@ -823,8 +842,8 @@ bool SceneRenderGraph::RefreshComputeBufferBindings(bool &prepared)
         const auto owner = ResolveGraphBufferOwner(m_pythonGraphDesc.buffers[index]);
         bind(handle, *owner, owner->GetAllocation()->IsGraphWritable() && !owner->IsFrozen());
     }
-    for (const auto &[handle, owner] : m_backend->materialBufferImports)
-        bind(handle, *owner, false);
+    for (const auto &[handle, index] : m_backend->materialBufferImports)
+        bind(handle, *m_materialBufferReads[index].buffer, false);
     m_graphBuilt = m_backend->graphBindings->RebindImportedBuffers(bindings);
     m_needsRebuild = !m_graphBuilt;
     return true;

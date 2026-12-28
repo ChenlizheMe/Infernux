@@ -1112,7 +1112,7 @@ Vertex vertex_main(uint id : SV_VulkanVertexID) {
     ApplyShaderAuthorResources(compiled, inputs);
     auto program = std::make_shared<FullscreenProgram>();
     program->code = std::make_shared<ShaderTargetCode>(std::move(compiled.targets.front()));
-    program->schema = schema;
+    program->SetSchema(schema);
     program->shaderId = "test/fullscreen";
     program->assetGuid = "test-fullscreen-guid";
     return program;

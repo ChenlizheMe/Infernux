@@ -592,7 +592,7 @@ void CheckFullscreenBufferInput()
     code->resources.push_back(std::move(parameters));
     FullscreenProgram program;
     program.code = std::move(code);
-    program.schema = R"({"domain":"fullscreen","inputs":[{"name":"values","kind":"Buffer","element":"float3"}],"parameters":[]})";
+    program.SetSchema(R"({"domain":"fullscreen","inputs":[{"name":"values","kind":"Buffer","element":"float3"}],"parameters":[]})");
     rhi::DeviceCaps capabilities;
     capabilities.limits.minStorageBufferOffsetAlignment = 256;
     capabilities.portable.maxStorageBufferBinding = 256;
@@ -1011,7 +1011,7 @@ void CheckFullscreenOutputs()
     auto program = std::make_shared<FullscreenProgram>();
     program->shaderId = "tests/mrt";
     program->code = code;
-    program->schema = R"({"domain":"fullscreen","inputs":[],"parameters":[]})";
+    program->SetSchema(R"({"domain":"fullscreen","inputs":[],"parameters":[]})");
     RenderGraphDescription graph;
     graph.textures = {{"first", integer[0]}, {"second", integer[1]}};
     GraphPassDesc pass;
@@ -1045,7 +1045,7 @@ void CheckFullscreenOutputs()
     sourceBinding.binding.type = rhi::BindingType::SampledTexture;
     sourceBinding.binding.sampleType = rhi::TextureSampleType::Uint;
     code->resources.push_back(sourceBinding);
-    program->schema = R"({"domain":"fullscreen","inputs":[{"name":"source_tex","kind":"UInt2D"}],"parameters":[]})";
+    program->SetSchema(R"({"domain":"fullscreen","inputs":[{"name":"source_tex","kind":"UInt2D"}],"parameters":[]})");
     graph.textures.push_back({"source", Format::RGBA32UInt});
     graph.passes[0].readTextures = {"source"};
     graph.passes[0].commands[0].inputBindings = {{"source_tex", "source"}};

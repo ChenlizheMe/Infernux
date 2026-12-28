@@ -596,11 +596,14 @@ MaterialPipelineManager::GetOrCreateRenderData(std::shared_ptr<InxMaterial> mate
 
     // Commit only after the full replacement is valid. Semantic pass entries
     // borrow Forward set 0 and are invalidated at this same commit point.
-    const bool replacingExisting = (it != m_renderDataMap.end());
-    const uint64_t pipelineGenBeforeRemove = m_pipelinePublicationGeneration;
-    RemovePassRenderData(name);
-    if (replacingExisting && m_pipelinePublicationGeneration == pipelineGenBeforeRemove)
-        AdvancePipelinePublicationGeneration();
+    // A pass can only be created from a live Forward entry. New publications
+    // therefore have no borrowers, even when other materials use this shader.
+    if (it != m_renderDataMap.end()) {
+        const uint64_t pipelineGenBeforeRemove = m_pipelinePublicationGeneration;
+        RemovePassRenderData(name);
+        if (m_pipelinePublicationGeneration == pipelineGenBeforeRemove)
+            AdvancePipelinePublicationGeneration();
+    }
     m_failedForwardPipelineHashes.erase(name);
     material->ClearPipelineDirty();
 
@@ -827,17 +830,16 @@ void MaterialPipelineManager::RefreshPublishedDescriptorHandle(const std::string
         return;
 
     const VkDescriptorSet published = forward->second->materialDescSet->descriptorSet;
-    if (published == VK_NULL_HANDLE || !m_descriptorManager.IsDescriptorSetLive(published))
+    if (published == forward->second->descriptorSet || published == VK_NULL_HANDLE ||
+        !m_descriptorManager.IsDescriptorSetLive(published))
         return;
 
-    const bool changed = forward->second->descriptorSet != published;
     forward->second->descriptorSet = published;
     for (auto &[key, passData] : m_passRenderDataMap) {
         if (key.materialKey == materialName && passData)
             passData->descriptorSet = published;
     }
-    if (changed)
-        ++m_publicationGeneration;
+    ++m_publicationGeneration;
 }
 
 void MaterialPipelineManager::SetDefaultTexture(VkImageView imageView, VkSampler sampler,

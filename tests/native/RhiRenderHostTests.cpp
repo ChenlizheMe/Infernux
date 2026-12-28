@@ -356,7 +356,7 @@ void Run()
         fullscreenProgram->shaderId = "test/fullscreen";
         fullscreenProgram->assetGuid = "test/fullscreen";
         fullscreenProgram->code = fullscreenCode;
-        fullscreenProgram->schema = shaderSource.schema;
+        fullscreenProgram->SetSchema(shaderSource.schema);
 
         Require(runtime->PrepareScreenComposition(fullscreenProgram, resizedInfo.format),
                 "runtime could not prepare the fullscreen composition pipeline");

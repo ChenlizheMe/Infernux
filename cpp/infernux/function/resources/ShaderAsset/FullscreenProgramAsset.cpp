@@ -94,7 +94,7 @@ std::shared_ptr<const FullscreenProgram> LoadFullscreenProgram(const std::string
     result->assetGuid = std::move(guid);
     result->shaderId = asset->shaderId;
     result->code = std::shared_ptr<const ShaderTargetCode>(asset->program, &*target);
-    result->schema = asset->authoringSchema;
+    result->SetSchema(asset->authoringSchema);
     // The fullscreen author domain uses the engine's fixed oversized triangle.
     result->coversEverySample = asset->programDomain == ShaderProgramDomain::Fullscreen && CoversEverySample(*target);
     return result;
