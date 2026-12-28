@@ -42,11 +42,11 @@ void CheckMaterialPassResourceReads()
         auto &forward = module->entries[2];
         vertex.stage = rhi::ShaderStage::Vertex;
         shadow.stage = forward.stage = rhi::ShaderStage::Fragment;
-        vertex.bindings = {{0, 9}}; // A real vertex deformation buffer.
-        shadow.bindings = {{0, 1}}; // Alpha coverage samples only the cutout texture.
+        vertex.bindings = {{0, 9}};          // A real vertex deformation buffer.
+        shadow.bindings = {{0, 1}};          // Alpha coverage samples only the cutout texture.
         forward.bindings = {{0, 3}, {0, 7}}; // Reflection texture and color-only buffer.
-        const std::array<std::pair<const char *, uint32_t>, 4> resources{{
-            {"coverage", 1}, {"reflection", 3}, {"color_data", 7}, {"deformation", 9}}};
+        const std::array<std::pair<const char *, uint32_t>, 4> resources{
+            {{"coverage", 1}, {"reflection", 3}, {"color_data", 7}, {"deformation", 9}}};
         for (const auto &[name, binding] : resources) {
             ShaderResourceLayout resource;
             resource.name = name;
@@ -96,7 +96,8 @@ void CheckComputeWorkDeclarations()
         DeclareGraphWorkNode(program, pass, work, 0, resolve);
         return pass;
     };
-    const auto partial = declare("Partial", {{{uniform, true}, {indirect, true}, {output, false}, {outputAlias, true}}});
+    const auto partial =
+        declare("Partial", {{{uniform, true}, {indirect, true}, {output, false}, {outputAlias, true}}});
     const auto &declared = program.Declarations()[partial];
     assert(declared.writes.size() == 1 && declared.writes.front().resource.version == 2);
     assert(declared.reads.size() == 2);
@@ -110,8 +111,8 @@ void CheckComputeWorkDeclarations()
 
     const auto clear = declare("Overwrite", {{{output, false}}});
     assert((program.Declarations()[clear].writes.front().usage & Usage::Discard) != Usage::None);
-    assert((program.CompileDeclaredStructure(versions.Latest(image.id)).schedule.order ==
-            std::vector<uint32_t>{clear}));
+    assert(
+        (program.CompileDeclaredStructure(versions.Latest(image.id)).schedule.order == std::vector<uint32_t>{clear}));
 
     GraphPassDesc authored;
     authored.name = "UserWork";
@@ -121,18 +122,19 @@ void CheckComputeWorkDeclarations()
     authored.commands.emplace_back().type = GraphCommandType::ComputeWork;
     RenderGraphWorkStorage storage;
     storage.passUses.emplace(authored.name, std::make_shared<const std::vector<GraphWorkDispatchUse>>(
-                                               std::vector<GraphWorkDispatchUse>{{uniform}, {uniform, indirect}}));
+                                                std::vector<GraphWorkDispatchUse>{{uniform}, {uniform, indirect}}));
     std::vector<uint32_t> dispatchNodes;
-    DeclareAuthoredGraphWork(program, {}, authored, {}, 8, {
-        [&](const std::string &name, uint32_t dispatch) {
-            assert(dispatch == dispatchNodes.size());
-            const auto id = program.AddPass({name, GraphPassType::Compute, 1}).id;
-            dispatchNodes.push_back(id);
-            return id;
-        },
-        resolve,
-        [&]() -> const RenderGraphWorkStorage & { return storage; },
-    });
+    DeclareAuthoredGraphWork(program, {}, authored, {}, 8,
+                             {
+                                 [&](const std::string &name, uint32_t dispatch) {
+                                     assert(dispatch == dispatchNodes.size());
+                                     const auto id = program.AddPass({name, GraphPassType::Compute, 1}).id;
+                                     dispatchNodes.push_back(id);
+                                     return id;
+                                 },
+                                 resolve,
+                                 [&]() -> const RenderGraphWorkStorage & { return storage; },
+                             });
     assert(dispatchNodes.size() == 2);
     for (uint32_t i = 0; i < dispatchNodes.size(); ++i) {
         const auto id = dispatchNodes[i];
@@ -208,8 +210,8 @@ void CheckGroupedShadowCulling()
     const glm::vec3 sunRayDir = glm::normalize(glm::vec3(0.6f, -0.7f, -0.35f));
     lighting::ShadowFrame dirFrame{};
     dirFrame.atlasSize = 4096;
-    dirFrame.views.push_back(lighting::BuildStableDirectionalCascade(
-        1u, 3u, cam, sunRayDir, 32.0f, 112.0f, lighting::ShadowAtlasRect{0, 0, 2048, 4}));
+    dirFrame.views.push_back(lighting::BuildStableDirectionalCascade(1u, 3u, cam, sunRayDir, 32.0f, 112.0f,
+                                                                     lighting::ShadowAtlasRect{0, 0, 2048, 4}));
     assert(dirFrame.views[0].cullingPlaneCount >= 6u);
     SceneShadowMeshDemand dirDemand(dirFrame);
     DrawCall upstreamCaster{};
@@ -296,9 +298,7 @@ void CheckMaterialGraphPublication()
     auto &draw = graph.passes.emplace_back().commands.emplace_back();
     draw.type = GraphCommandType::DrawRenderers;
     draw.rendererSelection = selection;
-    const auto publish = [&] {
-        return AcquireRenderGraphPublication(graph, [](const auto &) {}, {});
-    };
+    const auto publish = [&] { return AcquireRenderGraphPublication(graph, [](const auto &) {}, {}); };
     const auto captured = [](const auto &publication) {
         return publication->passes.front().commands.front().rendererSelection;
     };
@@ -592,7 +592,8 @@ void CheckFullscreenBufferInput()
     code->resources.push_back(std::move(parameters));
     FullscreenProgram program;
     program.code = std::move(code);
-    program.SetSchema(R"({"domain":"fullscreen","inputs":[{"name":"values","kind":"Buffer","element":"float3"}],"parameters":[]})");
+    program.SetSchema(
+        R"({"domain":"fullscreen","inputs":[{"name":"values","kind":"Buffer","element":"float3"}],"parameters":[]})");
     rhi::DeviceCaps capabilities;
     capabilities.limits.minStorageBufferOffsetAlignment = 256;
     capabilities.portable.maxStorageBufferBinding = 256;
@@ -605,8 +606,7 @@ void CheckFullscreenBufferInput()
     assert(range.offset == 256 && range.size == 32 && range.dataOffset == 8);
     assert((range.size - range.dataOffset) / layout.stride == 2);
 
-    const GraphFullscreenBufferSource capturedSource{
-        static_cast<uint32_t>(inputs[0].buffer - graph.buffers.data())};
+    const GraphFullscreenBufferSource capturedSource{static_cast<uint32_t>(inputs[0].buffer - graph.buffers.data())};
     auto replacement = graph;
     assert(RenderGraphTopologyEquals(graph, replacement));
     // ApplyPythonGraph replaces the resource vector without rebuilding the
@@ -1108,9 +1108,8 @@ void CheckSunShadowMaskInputs()
     graph.passes.push_back(explicitRead);
     graph.passes.push_back(implicit);
     const auto masks = ResolveGraphSunShadowMasks(graph);
-    assert(masks ==
-           (std::vector<std::string>{"", "", "first/sun_shadow_mask", "", "", "first/sun_shadow_mask",
-                                     "second/sun_shadow_mask"}));
+    assert(masks == (std::vector<std::string>{"", "", "first/sun_shadow_mask", "", "", "first/sun_shadow_mask",
+                                              "second/sun_shadow_mask"}));
     auto pass = graph.passes[5];
     graph.textures.push_back({"first/sun_shadow_mask", rhi::PixelFormat::R16SFloat});
     graph.textures.push_back({"color", rhi::PixelFormat::RGBA8UNorm});
@@ -1119,8 +1118,7 @@ void CheckSunShadowMaskInputs()
     graph.textures.push_back({"historyDepth", rhi::PixelFormat::D32SFloat});
     pass.writeColors = {{0, "color"}};
     pass.readTextures.insert(pass.readTextures.end(), {"depth", "color"});
-    pass.commands.front().inputBindings = {{"sampled_depth", "historyDepth"},
-                                           {"shadow", "first/sun_shadow_mask"}};
+    pass.commands.front().inputBindings = {{"sampled_depth", "historyDepth"}, {"shadow", "first/sun_shadow_mask"}};
     pass.commands.front().alphaBlend = true;
     pass.bufferAccesses = {{"surfaceTable", GraphBufferAccessType::StorageRead},
                            {"drawArguments", GraphBufferAccessType::IndirectRead},
@@ -1794,7 +1792,7 @@ int main(int argc, char **argv)
     CheckGraphTransferPlan();
     if (argc == 2 && std::string_view(argv[1]) == "--graph-buffer-contract") {
         CheckGraphBufferValidation();
-            return 0;
+        return 0;
     }
     CheckCameraHistoryResetIsolation();
     CheckFullscreenState();

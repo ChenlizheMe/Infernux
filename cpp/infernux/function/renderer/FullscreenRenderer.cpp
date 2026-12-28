@@ -739,8 +739,8 @@ FullscreenRenderer::PrepareParameters(const FullscreenProgram &program,
     result.copies.reserve(parameters.size());
     for (const auto &parameter : parameters) {
         const auto &name = parameter.first;
-        const auto declaration = std::find_if(declarations.begin(), declarations.end(),
-                                              [&](const auto &item) { return item.name == name; });
+        const auto declaration =
+            std::find_if(declarations.begin(), declarations.end(), [&](const auto &item) { return item.name == name; });
         if (declaration == declarations.end())
             throw std::invalid_argument("Fullscreen parameter is not declared: " + name);
         result.values.push_back(parameter.second.ConvertTo(declaration->kind));
