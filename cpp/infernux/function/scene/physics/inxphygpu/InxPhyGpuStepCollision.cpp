@@ -308,8 +308,10 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
         const auto polygonRecords = 5 * uint64_t{convexWords[1][3]};
         const auto candidateRecords = 2 * uint64_t{convexWords[3][2]};
         const auto workerRecords = 2 * uint64_t{layout[1]} + layout[2] + std::max(polygonRecords, candidateRecords);
-        const auto scratch = b.Slot(4 * convexWorkers * workerRecords);
-        const auto horizon = b.Slot(uint64_t{convexWorkers} * layout[3]);
+        // Narrowphase workers own their temporary polytope and horizon. No
+        // contact history or published output refers to these allocations.
+        const auto scratch = b.TransientScratch("narrowphasePolytope", 4 * convexWorkers * workerRecords);
+        const auto horizon = b.TransientScratch("narrowphaseHorizon", uint64_t{convexWorkers} * layout[3]);
         const auto narrowphase = [&](std::string_view module, std::string_view name) {
             auto dispatch = b.Dispatch(module, name, convexWorkers,
                                        {{0, settings, R},

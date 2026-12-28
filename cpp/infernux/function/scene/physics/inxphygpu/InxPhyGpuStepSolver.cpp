@@ -169,8 +169,8 @@ void AddSceneContinuousCollision(StepBuilder &b, const InxPhyGpuModel &model, co
     const auto ng = model.dimensions.layout[0];
     const auto motion = b.Slot(16 * uint64_t{nb} * b.worlds);
     constexpr uint64_t workers = uint64_t{INX_CCD_LINEAR_GROUPS} * 64, records = 1360, edges = 512;
-    const auto scratch = b.Slot(4 * workers * records * b.worlds);
-    const auto horizon = b.Slot(workers * edges * b.worlds);
+    const auto scratch = b.TransientScratch("sceneCcdPolytope", 4 * workers * records * b.worlds);
+    const auto horizon = b.TransientScratch("sceneCcdHorizon", workers * edges * b.worlds);
     const auto ccdBvhBounds = b.Zero("sceneCcdBvhBounds", 8 * uint64_t{std::max(1u, ccd.rayNodeCount)} * b.worlds);
 
     b.Add("scene_ccd", "prepare_scene_ccd", nb,
@@ -1165,7 +1165,18 @@ ContactResponse AppendAvbdSolver(StepBuilder &b, const InxPhyGpuModel &model, co
     const auto blocks = cfg.nv / 6u;
     const bool hasSceneJoints = !model.sceneJoints.empty() && model.sceneJoints.front()[0] != 0u;
     const bool stabilizePose = dyn.sceneMotion != NoModelIndex && (cfg.detectContacts || hasSceneJoints);
-    const auto graph = b.Zero("avbdGraph", across(4ull * (1 + colors + 2ull * blocks + 2ull * cfg.rows)));
+    // Breaking one assembly can change the number of bodies every step. Round
+    // only the backing storage of a single world, keeping the graph offsets,
+    // dispatch counts and the full initialization clear unchanged.
+    auto graphWords = across(4ull * (1 + colors + 2ull * blocks + 2ull * cfg.rows));
+    if (b.worlds == 1) {
+        constexpr uint64_t pageWords = 4096 / sizeof(uint32_t);
+        const auto padded = (graphWords + pageWords - 1) / pageWords * pageWords;
+        // Stay within the storage range already required by constraintRows.
+        if (padded <= 12ull * cfg.rows && padded <= UINT32_MAX)
+            graphWords = padded;
+    }
+    const auto graph = b.ReusableZero("avbdGraph", graphWords);
     const auto primalReject = b.Slot(b.worlds);
     const auto grids = b.Zero("avbdDispatch", 4u * (countGrid + 1u), BufferUsageFlags::Indirect);
     const auto motion = b.Zero("avbdDisplacement", across(2ull * cfg.nv));
