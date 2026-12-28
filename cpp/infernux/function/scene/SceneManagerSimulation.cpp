@@ -1063,8 +1063,11 @@ void SceneManager::ContinueRuntimeFrames(FrameWorkOwner &work, std::chrono::stea
         if (now >= deadline)
             break;
         const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
-        if (!physics.WaitForSubmittedFixedBatch(static_cast<uint64_t>(remaining)))
-            break;
+        {
+            const ScenePhaseTimer timer{&m_lastFrameProfile.gpuFixedWaitMs};
+            if (!physics.WaitForSubmittedFixedBatch(static_cast<uint64_t>(remaining)))
+                break;
+        }
         const auto progress = work.ProgressSerial();
         pending = advance();
         if (work.ProgressSerial() == progress || publicationReady())

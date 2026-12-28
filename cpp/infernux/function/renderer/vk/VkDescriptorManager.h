@@ -134,7 +134,9 @@ class VkDescriptorManager
     std::array<std::vector<PoolPage>, static_cast<size_t>(DescriptorArena::Count)> m_pools;
     std::unordered_map<uint64_t, LeaseState> m_leases;
     uint64_t m_retiredLease = 0;
-    std::unordered_map<uint64_t, uint64_t> m_nativeLeaseIds;
+    // Rehashing m_leases preserves node addresses. Remove the native index
+    // before erasing each owning node, always under m_mutex.
+    std::unordered_map<VkDescriptorSet, LeaseState *> m_nativeLeases;
     std::unordered_map<VkDescriptorSet, rhi::SubmissionTicket> m_externalUploadSources;
     size_t m_peakLiveSets = 0;
     uint64_t m_allocationFailures = 0;

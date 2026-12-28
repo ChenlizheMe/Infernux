@@ -395,33 +395,15 @@ class StepBuilder
     std::shared_ptr<ComputeKernel> Kernel(const ShaderTargetCode &program, const ShaderEntryPointCode &entry,
                                           const Bindings &bindings, Projection bindingOf)
     {
-        if (entry.bindings.size() != bindings.size())
-            throw std::logic_error("inxphygpu step resource count for " + entry.name + ": shader declares " +
-                                   std::to_string(entry.bindings.size()) + ", step binds " +
-                                   std::to_string(bindings.size()));
-        auto &kernel = kernels[&entry];
-        std::vector<ComputeBufferBinding> descriptors;
-        if (!kernel)
-            descriptors.reserve(bindings.size());
-        for (const auto &use : bindings) {
-            const auto binding = bindingOf(use);
-            const std::array<uint32_t, 2> key{0, binding};
-            if (std::find(entry.bindings.begin(), entry.bindings.end(), key) == entry.bindings.end())
-                throw std::logic_error("inxphygpu step resource is absent from " + entry.name);
-            if (!kernel) {
-                const auto resource =
-                    std::find_if(program.resources.begin(), program.resources.end(),
-                                 [&](const auto &r) { return r.set == key[0] && r.binding.binding == key[1]; });
-                if (resource == program.resources.end())
-                    throw std::logic_error("inxphygpu step resource has no layout in " + entry.name);
-                descriptors.push_back({binding, resource->binding.type, resource->binding.readOnlyStorage});
-            }
-        }
-        if (!kernel) {
-            kernel = AcquireCachedKernel(entry, std::move(descriptors));
-            programOrder.push_back(kernel);
-        }
-        return kernel;
+        auto &layout = kernels[&entry];
+        if (layout && layout->Matches(program, entry, bindings, bindingOf))
+            return layout->kernel;
+        auto next = InxPhyGpuKernelCache::AcquireReflected(host, target, program, entry, bindings, bindingOf);
+        // Permutations share the same native pipeline. Prepare it once per entry.
+        if (!layout)
+            programOrder.push_back(next->kernel);
+        layout = std::move(next);
+        return layout->kernel;
     }
 
     void Add(std::string_view module, std::string_view name, uint32_t x, std::initializer_list<Use> uses,
@@ -572,18 +554,12 @@ class StepBuilder
     std::vector<std::pair<std::string, uint32_t>> scratchPortSlots;
 
   private:
-    std::shared_ptr<ComputeKernel> AcquireCachedKernel(const ShaderEntryPointCode &entry,
-                                                       std::vector<ComputeBufferBinding> descriptors)
-    {
-        return InxPhyGpuKernelCache::Acquire(host, target, entry, std::move(descriptors));
-    }
-
     ComputeHost &host;
     ShaderCodeTarget target;
     const std::vector<InxPhyGpuStepInitialWorld> *initialWorlds;
     bool programsOnly;
     std::array<std::unordered_map<std::string_view, const ShaderTargetCode *>, 2> programs;
-    std::unordered_map<const ShaderEntryPointCode *, std::shared_ptr<ComputeKernel>> kernels;
+    std::unordered_map<const ShaderEntryPointCode *, std::shared_ptr<const InxPhyGpuKernelCache::Entry>> kernels;
     std::vector<std::shared_ptr<ComputeKernel>> programOrder;
     std::optional<PhysicsRayIndex> m_rayIndex;
     const InxPhyGpuModel *m_rayIndexModel = nullptr;

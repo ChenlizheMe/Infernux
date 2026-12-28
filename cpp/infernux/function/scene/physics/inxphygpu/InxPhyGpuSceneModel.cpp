@@ -677,14 +677,18 @@ InxPhyGpuSceneCapture PrepareInxPhyGpuSceneActor(const PhysicsActorAuthoring &au
                                                             art.bind};
         }
     }
-    source.colliders.reserve(author.surfaces.size());
-    result.surfaces.reserve(author.surfaces.size());
+    std::vector<InxPhyGpuSceneCollider> colliders;
+    std::vector<InxPhyGpuSceneSurfaceIdentity> surfaces;
+    colliders.reserve(author.surfaces.size());
+    surfaces.reserve(author.surfaces.size());
     for (const auto &surface : author.surfaces) {
-        source.colliders.push_back({surface.colliderId, surface.generation, surface.layer, surface.collisionMask,
-                                    surface.friction, surface.sensor, surface.restitution, surface.frictionCombine,
-                                    surface.bounceCombine});
-        result.surfaces.push_back({surface.target, surface.gameObjectId, surface.colliderId, surface.generation});
+        colliders.push_back({surface.colliderId, surface.generation, surface.layer, surface.collisionMask,
+                             surface.friction, surface.sensor, surface.restitution, surface.frictionCombine,
+                             surface.bounceCombine});
+        surfaces.push_back({surface.target, surface.gameObjectId, surface.colliderId, surface.generation});
     }
+    source.colliders = std::move(colliders);
+    result.surfaces = std::move(surfaces);
     return result;
 }
 

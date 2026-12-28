@@ -42,7 +42,7 @@ struct InxPhyGpuRegisteredBody
     uint32_t bodyId;
     uint64_t shapeRevision;
     PhysicsActorHandle actor{};
-    std::vector<InxPhyGpuSceneSurfaceIdentity> surfaces{}; // Author collider order.
+    ImmutableSceneRows<InxPhyGpuSceneSurfaceIdentity> surfaces{}; // Author collider order.
     PhysicsTargetReference bodyTarget{};
 };
 

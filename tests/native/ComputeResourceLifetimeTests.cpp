@@ -312,6 +312,83 @@ std::shared_ptr<ComputeReadback> SubmitReadback(const std::shared_ptr<ComputeBuf
     return result;
 }
 
+void VerifyReflectedKernelLayouts()
+{
+    using Cache = infernux::physics::inxphygpu::InxPhyGpuKernelCache;
+    using Target = infernux::ShaderCodeTarget;
+    TestDevice device;
+    TestQueue queue;
+    auto services = std::make_shared<ComputeHostServices>();
+    services->alive = true;
+    ComputeHost host(device, queue, services), alias(device, queue);
+    infernux::ShaderTargetCode program;
+    program.entries.resize(2);
+    auto &entry = program.entries[0];
+    entry.name = "main";
+    entry.code.resize(20);
+    entry.bindings = {{0, 71}, {0, 2}};
+    program.entries[1] = entry;
+    program.resources.resize(3);
+    program.resources[0].set = 1;
+    program.resources[0].binding.binding = 2;
+    program.resources[1].binding.binding = 2;
+    program.resources[2].binding.binding = 71;
+    for (auto &resource : program.resources)
+        resource.binding.type = BindingType::StorageBuffer;
+    program.resources[2].binding.readOnlyStorage = true;
+
+    const auto slot = [](uint32_t value) { return value; };
+    const std::array<uint32_t, 2> sorted{2, 71}, reversed{71, 2};
+    const auto acquire = [&](const auto &bindings) {
+        return Cache::AcquireReflected(alias, Target::SpirV, program, entry, bindings, slot);
+    };
+    const std::vector<ComputeBufferBinding> descriptors{{2}, {71, BindingType::StorageBuffer, true}};
+    std::weak_ptr<ComputeKernel> canonical, permutation;
+    {
+        auto prepared = Cache::Acquire(host, Target::SpirV, entry, descriptors);
+        canonical = prepared;
+        auto ordered = acquire(sorted);
+        assert(ordered->kernel == prepared && ordered == acquire(sorted));
+        assert(ordered->Matches(program, entry, sorted, slot));
+        assert(!ordered->Matches(program, entry, reversed, slot));
+        auto alternate = acquire(reversed);
+        permutation = alternate->kernel;
+        assert(alternate != ordered && alternate == acquire(reversed));
+        assert((alternate->kernel->GetBufferBindings() == std::vector<uint32_t>{71, 2}));
+        assert(device.live.size() == 1); // Both orders share one native binding layout.
+        assert(Cache::Acquire(alias, Target::Wgsl, entry, descriptors) != prepared);
+        assert(Cache::Acquire(alias, Target::SpirV, program.entries[1], descriptors) != prepared);
+
+        program.resources[2].binding.readOnlyStorage = false;
+        auto writable = acquire(sorted);
+        assert(writable->kernel != prepared);
+        program.resources[2].binding.type = BindingType::UniformBuffer;
+        auto uniform = acquire(sorted);
+        assert(uniform->kernel != writable->kernel && uniform->kernel != prepared);
+        const auto rejects = [&](const auto &bindings) {
+            try {
+                (void)acquire(bindings);
+            } catch (const std::logic_error &) {
+                return true;
+            }
+            return false;
+        };
+        assert(rejects(std::array<uint32_t, 1>{2}));
+        assert(rejects(std::array<uint32_t, 2>{2, 5}));
+        entry.bindings[1][0] = 1;
+        assert(rejects(sorted));
+        entry.bindings[1][0] = 0;
+        program.resources.pop_back();
+        assert(rejects(sorted));
+    }
+    services->alive = false;
+    // A hit on a live alias still retires the old service and all of its views.
+    (void)Cache::Acquire(alias, Target::Wgsl, entry, descriptors);
+    assert(canonical.expired() && permutation.expired());
+    Cache::Clear(alias);
+    assert(device.live.empty());
+}
+
 void VerifyCompletionFailure()
 {
     TestDevice device;
@@ -562,6 +639,7 @@ void VerifyIndirectLifetime()
 
 int main()
 {
+    VerifyReflectedKernelLayouts();
     VerifyCompletionFailure();
     if (!VerifyDispatchLimits())
         return 1;

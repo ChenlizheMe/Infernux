@@ -1018,8 +1018,17 @@ void ComputeKernel::PrepareValues(const PreparedBatch &batch, std::vector<Buffer
                             [allocation](const auto &item) { return item.allocation.get() == allocation; });
     };
     const auto include = [&](const auto &allocation) {
-        if (find(allocation.get()) == values.end())
-            values.push_back({allocation, allocation->m_initialized, allocation->m_written});
+        // Submission only unions ranges. A fully covered allocation cannot
+        // change either set, even across batches submitted together.
+        const auto size = allocation->GetByteSize();
+        if (intervals::Contains(allocation->m_initialized, 0, size) &&
+            intervals::Contains(allocation->m_written, 0, size))
+            return;
+        if (find(allocation.get()) != values.end())
+            return;
+        if (values.empty())
+            values.reserve(batch.updatedBuffers.size() + batch.writtenBuffers.size());
+        values.push_back({allocation, allocation->m_initialized, allocation->m_written});
     };
     for (const auto &buffer : batch.updatedBuffers)
         include(buffer);
@@ -1035,7 +1044,10 @@ void ComputeKernel::PrepareValues(const PreparedBatch &batch, std::vector<Buffer
         if (!copy.preserveInitialization &&
             !intervals::Contains(source, region.sourceOffset, region.sourceOffset + region.byteSize))
             throw std::invalid_argument("Compute copy source lacks a prior accepted complete writer");
-        auto &target = *find(copy.destination.get());
+        const auto destination = find(copy.destination.get());
+        if (destination == values.end())
+            return;
+        auto &target = *destination;
         if (copy.preserveInitialization) {
             const auto proven =
                 intervals::Intersect(source, {{region.sourceOffset, region.sourceOffset + region.byteSize}});
@@ -1050,20 +1062,23 @@ void ComputeKernel::PrepareValues(const PreparedBatch &batch, std::vector<Buffer
     for (const auto &copy : batch.preservation)
         applyCopy(copy);
     for (const auto &update : batch.updates) {
-        auto &target = *find(update.allocation.get());
-        intervals::Add(target.initialized, update.offset, update.offset + update.data.size());
-        intervals::Add(target.written, update.offset, update.offset + update.data.size());
+        if (const auto target = find(update.allocation.get()); target != values.end()) {
+            intervals::Add(target->initialized, update.offset, update.offset + update.data.size());
+            intervals::Add(target->written, update.offset, update.offset + update.data.size());
+        }
     }
     std::vector<Transfer::Prefix> prefixes;
     const auto require = [&](Allocation allocation, uint64_t begin, uint64_t end, Transfer::Requirement kind) {
         Transfer::Check(known(allocation), begin, end, kind);
     };
     const auto initialize = [&](Allocation allocation, uint64_t begin, uint64_t end) {
-        intervals::Add(find(allocation)->initialized, begin, end);
+        if (const auto target = find(allocation); target != values.end())
+            intervals::Add(target->initialized, begin, end);
     };
     const auto readPrefix = [&](const auto &wanted) { RequirePrefix(prefixes, wanted); };
     const auto write = [&](Allocation allocation) {
-        intervals::Add(find(allocation)->written, 0, allocation->GetByteSize());
+        if (const auto target = find(allocation); target != values.end())
+            intervals::Add(target->written, 0, allocation->GetByteSize());
         InvalidatePrefixes(prefixes, allocation);
     };
     const auto publishPrefix = [&](const auto &prefix) { prefixes.push_back(prefix); };
@@ -1087,9 +1102,10 @@ void ComputeKernel::PrepareValues(const PreparedBatch &batch, std::vector<Buffer
         for (const auto &buffer : transfer.buffers) {
             if (!buffer.written)
                 continue;
-            auto &target = *find(buffer.allocation);
-            intervals::Add(target.initialized, buffer.initialized);
-            intervals::Add(target.written, 0, buffer.allocation->GetByteSize());
+            if (const auto target = find(buffer.allocation); target != values.end()) {
+                intervals::Add(target->initialized, buffer.initialized);
+                intervals::Add(target->written, 0, buffer.allocation->GetByteSize());
+            }
             InvalidatePrefixes(prefixes, buffer.allocation);
         }
         prefixes.insert(prefixes.end(), transfer.producedPrefixes.begin(), transfer.producedPrefixes.end());

@@ -101,8 +101,8 @@ DescriptorLease VkDescriptorManager::Allocate(VkDescriptorSetLayout layout, Desc
     lease.pool = owner->pool;
     lease.layout = layout;
     ++owner->liveSets;
-    m_leases.emplace(lease.id, LeaseState{lease});
-    m_nativeLeaseIds.emplace(reinterpret_cast<uint64_t>(set), lease.id);
+    const auto entry = m_leases.emplace(lease.id, LeaseState{lease}).first;
+    m_nativeLeases.emplace(set, &entry->second);
     m_peakLiveSets = (std::max)(m_peakLiveSets, m_leases.size());
     return lease;
 }
@@ -159,8 +159,8 @@ DescriptorLease VkDescriptorManager::AllocateBindlessTextureSet(VkDescriptorSetL
     lease.pool = pool;
     lease.layout = layout;
     ++page.liveSets;
-    m_leases.emplace(lease.id, LeaseState{lease});
-    m_nativeLeaseIds.emplace(reinterpret_cast<uint64_t>(set), lease.id);
+    const auto entry = m_leases.emplace(lease.id, LeaseState{lease}).first;
+    m_nativeLeases.emplace(set, &entry->second);
     m_peakLiveSets = (std::max)(m_peakLiveSets, m_leases.size());
     return lease;
 }
@@ -196,8 +196,8 @@ void VkDescriptorManager::MarkUsed(const VkDescriptorSet *sets, uint32_t count, 
     auto *reads = SubmissionReadScope::Current(commands);
     std::lock_guard lock(m_mutex);
     for (uint32_t index = 0; index < count; ++index) {
-        const auto native = m_nativeLeaseIds.find(reinterpret_cast<uint64_t>(sets[index]));
-        if (native == m_nativeLeaseIds.end()) {
+        const auto native = m_nativeLeases.find(sets[index]);
+        if (native == m_nativeLeases.end()) {
             if (reads) {
                 const auto source = m_externalUploadSources.find(sets[index]);
                 if (source != m_externalUploadSources.end())
@@ -205,14 +205,12 @@ void VkDescriptorManager::MarkUsed(const VkDescriptorSet *sets, uint32_t count, 
             }
             continue;
         }
-        const auto found = m_leases.find(native->second);
-        if (found == m_leases.end())
-            continue;
-        found->second.lastUse = (std::max)(found->second.lastUse, serial);
-        if (found->second.retired)
-            found->second.retireAfter = (std::max)(found->second.retireAfter, serial);
+        auto &state = *native->second;
+        state.lastUse = (std::max)(state.lastUse, serial);
+        if (state.retired)
+            state.retireAfter = (std::max)(state.retireAfter, serial);
         if (reads)
-            reads->Add(found->second.uploadSources, stages);
+            reads->Add(state.uploadSources, stages);
     }
 }
 
@@ -302,9 +300,9 @@ size_t VkDescriptorManager::Collect(rhi::SubmissionSerial completedSerial) noexc
 void VkDescriptorManager::Destroy() noexcept
 {
     std::lock_guard lock(m_mutex);
+    m_nativeLeases.clear();
     m_leases.clear();
     m_retiredLease = 0;
-    m_nativeLeaseIds.clear();
     m_externalUploadSources.clear();
     if (m_device != VK_NULL_HANDLE) {
         for (auto &arena : m_pools) {
@@ -410,9 +408,9 @@ VkDescriptorPool VkDescriptorManager::CreatePool(DescriptorArena arena, uint32_t
 
 void VkDescriptorManager::FreeLease(LeaseState &state) noexcept
 {
+    m_nativeLeases.erase(state.lease.set);
     if (m_device == VK_NULL_HANDLE || state.lease.set == VK_NULL_HANDLE || state.lease.pool == VK_NULL_HANDLE)
         return;
-    m_nativeLeaseIds.erase(reinterpret_cast<uint64_t>(state.lease.set));
     (void)vkFreeDescriptorSets(m_device, state.lease.pool, 1, &state.lease.set);
     auto &pages = m_pools[ArenaIndex(state.lease.arena)];
     const auto page = std::find_if(pages.begin(), pages.end(), [&](const PoolPage &candidate) {

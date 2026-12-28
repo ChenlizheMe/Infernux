@@ -906,9 +906,12 @@ void PhysicsWorld::ServiceAdmittedGpuBatches()
 bool PhysicsWorld::WaitForSubmittedFixedBatch(uint64_t timeoutNanoseconds)
 {
     for (const auto &batch : m_runningGpuBatches) {
-        if (batch->begin || (!batch->admissions && !batch->initialize) || !batch->HasExecutionTurn())
+        if ((!batch->initialize && (batch->begin || !batch->admissions)) || !batch->HasExecutionTurn())
             continue;
-        const auto result = batch->runtime->WaitForProgress(timeoutNanoseconds);
+        // A rebuilt scene may already have submitted its initialization while
+        // BeginFixed is queued behind it. Only wait on that actual submission.
+        const auto result = batch->begin ? batch->runtime->WaitForSubmittedReceipt(timeoutNanoseconds)
+                                         : batch->runtime->WaitForProgress(timeoutNanoseconds);
         if (result != FrameWorkWaitResult::Blocked)
             return result == FrameWorkWaitResult::Progress;
     }

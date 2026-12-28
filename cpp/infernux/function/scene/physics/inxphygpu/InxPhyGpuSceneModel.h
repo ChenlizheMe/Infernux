@@ -11,10 +11,50 @@
 
 #include <Jolt/Physics/Collision/Shape/Shape.h>
 #include <function/resources/PhysicMaterial/PhysicMaterial.h>
+#include <memory>
+#include <utility>
 #include <variant>
+#include <vector>
 
 namespace infernux::physics::inxphygpu
 {
+
+// A cached actor and multiple accepted or proposed layouts can outlive each other.
+// Freeze the rows once, preserving author order and the lifetime of each target.
+template <class T> class ImmutableSceneRows
+{
+  public:
+    ImmutableSceneRows() = default;
+    ImmutableSceneRows(std::vector<T> rows)
+    {
+        if (!rows.empty())
+            m_rows = std::make_shared<const std::vector<T>>(std::move(rows));
+    }
+
+    [[nodiscard]] bool empty() const noexcept
+    {
+        return !m_rows;
+    }
+    [[nodiscard]] size_t size() const noexcept
+    {
+        return m_rows ? m_rows->size() : 0;
+    }
+    [[nodiscard]] const T &operator[](size_t index) const noexcept
+    {
+        return (*m_rows)[index];
+    }
+    [[nodiscard]] const T *begin() const noexcept
+    {
+        return m_rows ? m_rows->data() : nullptr;
+    }
+    [[nodiscard]] const T *end() const noexcept
+    {
+        return m_rows ? m_rows->data() + m_rows->size() : nullptr;
+    }
+
+  private:
+    std::shared_ptr<const std::vector<T>> m_rows;
+};
 
 struct InxPhyGpuSceneCollider
 {
@@ -57,7 +97,7 @@ struct InxPhyGpuSceneActor
     std::optional<PreparedBodyMass> mass; // Authored or geometry-derived dynamic tensor.
     bool kinematic = false;
     float gravityFactor = 1.0f;
-    std::vector<InxPhyGpuSceneCollider> colliders;
+    ImmutableSceneRows<InxPhyGpuSceneCollider> colliders;
     ModelRigidMotion motion;
     glm::vec3 scale{1.0f};
     uint32_t frozenAxes = 0; // World-space COM translation, then world-space rotation.
@@ -76,7 +116,7 @@ struct InxPhyGpuSceneSurfaceIdentity
 struct InxPhyGpuSceneCapture
 {
     InxPhyGpuSceneActor actor;
-    std::vector<InxPhyGpuSceneSurfaceIdentity> surfaces;
+    ImmutableSceneRows<InxPhyGpuSceneSurfaceIdentity> surfaces;
 };
 
 struct InxPhyGpuQueryShape

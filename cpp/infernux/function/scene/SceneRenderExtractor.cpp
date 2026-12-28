@@ -1738,16 +1738,25 @@ void SceneRenderExtractor::SortRenderables(RenderWorldFrame &frame)
         return a.materialSortKey < b.materialSortKey;
     });
 
-    std::vector<RenderProxy> sortedProxies;
-    std::vector<SceneRenderSource> sortedSources;
-    sortedProxies.reserve(order.size());
-    sortedSources.reserve(order.size());
-    for (size_t index : order) {
-        sortedProxies.push_back(std::move(frame.m_proxies[index]));
-        sortedSources.push_back(std::move(m_sceneSources[index]));
+    // order[dst] is the original source index. Apply each cycle in place
+    // so a layout change doesn't allocate two more scene-sized arrays.
+    for (size_t first = 0; first < order.size(); ++first) {
+        if (order[first] == first)
+            continue;
+        auto proxy = std::move(frame.m_proxies[first]);
+        auto source = std::move(m_sceneSources[first]);
+        size_t dst = first;
+        while (order[dst] != first) {
+            const size_t src = order[dst];
+            frame.m_proxies[dst] = std::move(frame.m_proxies[src]);
+            m_sceneSources[dst] = std::move(m_sceneSources[src]);
+            order[dst] = dst;
+            dst = src;
+        }
+        frame.m_proxies[dst] = std::move(proxy);
+        m_sceneSources[dst] = std::move(source);
+        order[dst] = dst;
     }
-    frame.m_proxies = std::move(sortedProxies);
-    m_sceneSources = std::move(sortedSources);
     m_nonPoseRenderableIndices.clear();
     for (size_t idx = 0; idx < m_sceneSources.size(); ++idx) {
         const auto &src = m_sceneSources[idx];

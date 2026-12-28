@@ -840,26 +840,38 @@ PhysicsWorld::CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain, bool consumeRest
         store.HasPendingJointDependencies(world))
         return nullptr;
 
-    std::vector<std::pair<uint64_t, uint32_t>> actorsByOwner;
+    // Registration and ECS storage stay stable during this owner-thread capture.
+    // Keep the resolved entries local to this call, including across the sort.
+    struct ActorRow
+    {
+        uint64_t ownerId;
+        uint32_t bodyId;
+        BodyRegistration *binding;
+        const PhysicsActorData *actor;
+    };
+    std::vector<ActorRow> actorsByOwner;
     actorsByOwner.reserve(domain.bodyIds.size());
     for (const auto id : domain.bodyIds) {
-        const auto &actor = store.GetActor(domain.bodyActors.at(id).actor);
+        auto &binding = domain.bodyActors.at(id);
+        const auto &actor = store.GetActor(binding.actor);
         if (actor.bodyInBroadphase && !actor.sceneSuspended)
-            actorsByOwner.emplace_back(actor.owner->GetID(), id);
+            actorsByOwner.push_back({actor.owner->GetID(), id, &binding, &actor});
     }
     // A mesh can finish cooking after other bodies are registered in its world.
     // Model rows follow scene identity independently of that completion order.
-    std::sort(actorsByOwner.begin(), actorsByOwner.end());
+    std::sort(actorsByOwner.begin(), actorsByOwner.end(), [](const ActorRow &a, const ActorRow &b) {
+        return a.ownerId != b.ownerId ? a.ownerId < b.ownerId : a.bodyId < b.bodyId;
+    });
 
     TransformECSStore::PhysicsPoseReadScope authored(*world.stores.transforms);
     std::vector<InxPhyGpuSceneActor> actors;
     std::vector<InxPhyGpuRegisteredBody> bodies;
     actors.reserve(actorsByOwner.size());
     bodies.reserve(actorsByOwner.size());
-    for (const auto &actorKey : actorsByOwner) {
-        const auto id = actorKey.second;
-        auto &binding = domain.bodyActors.at(id);
-        const auto &actor = store.GetActor(binding.actor);
+    for (const auto &row : actorsByOwner) {
+        const auto id = row.bodyId;
+        auto &binding = *row.binding;
+        const auto &actor = *row.actor;
         auto captured = binding.nativeAuthor ? std::nullopt : PhysicsActorAuthoring::Capture(actor);
         if (!binding.nativeAuthor && !captured)
             return nullptr;
