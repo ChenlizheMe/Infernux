@@ -407,6 +407,21 @@ static void TestRecycledMaterialPublications(SceneManager &manager, bool borrowB
         assert(frame->DrawCalls().drawCalls.front().material->GetFloat("scale") == 1.0f);
         assert(frame->DrawCalls().drawCalls.front().material == current->DrawCalls().drawCalls.front().material);
     }
+    // Retaining all slots forces freshly allocated frames to use the same
+    // draw layout. Patching their transforms must leave older views intact.
+    std::vector<std::shared_ptr<const RenderWorldFrame>> held;
+    for (int i = 0; i < 6; ++i) {
+        object->GetTransform()->SetPosition({float(i + 10), 0, 5});
+        held.push_back(capture());
+    }
+    for (size_t i = 0; i < held.size(); ++i) {
+        const auto &draw = held[i]->DrawCalls().drawCalls.front();
+        assert(draw.worldMatrix[3].x == float(i + 10));
+        assert(draw.identity == current->DrawCalls().drawCalls.front().identity);
+        assert(draw.surfaceId == current->DrawCalls().drawCalls.front().surfaceId);
+        assert(draw.material == current->DrawCalls().drawCalls.front().material);
+    }
+    held.clear();
     // Simulate a shared animated material alongside a static one. The same
     // slot can be several edits behind and the original frame is still live.
     auto *sibling = scene->CreateGameObject("Sibling")->AddComponent<MeshRenderer>();

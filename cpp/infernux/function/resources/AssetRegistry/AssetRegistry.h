@@ -283,6 +283,8 @@ class AssetRegistry
     // ── Queries ──────────────────────────────────────────────────────────────
 
     [[nodiscard]] bool IsLoaded(const std::string &guid) const;
+    /// A version may outlive eviction. Only match the currently resident entry.
+    [[nodiscard]] bool IsVersionLoaded(const std::string &guid, uint64_t runtimeVersion) const;
     [[nodiscard]] ResourceType GetAssetType(const std::string &guid) const;
     [[nodiscard]] uint64_t GetAssetVersion(const std::string &guid) const;
     /// Content invalidation is independent of CPU residency and publication.

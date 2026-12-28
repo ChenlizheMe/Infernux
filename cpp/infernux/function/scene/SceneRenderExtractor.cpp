@@ -466,6 +466,19 @@ size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication
         return m_visibleCount;
     }
 
+    // A layout change retires every slot in the recycle pool. A new slot
+    // can start from the last frozen draw list for this layout, just as if
+    // it had borrowed that geometry from an unchanged frame. The lists
+    // are copied before any transform, palette or material is patched.
+    const bool seedLayout = !borrowedGeometry && !frame.MatchesSource(worldId, currentVersion) &&
+                            !m_hasDynamicGeometryRenderers && canReuseMaterialList && previous &&
+                            previous->MatchesSource(worldId, currentVersion) &&
+                            previous->SimulationEpoch() == simulationEpoch && !previous->HasForcedBufferUpdate() &&
+                            previous->m_sourceMeshMaterialRevision == meshMaterialSourceRevision &&
+                            m_observedMeshBufferDirtyRevision == MeshRenderer::GetGlobalMeshBufferDirtyRevision() &&
+                            previous->Proxies().size() == m_sceneSources.size();
+    if (seedLayout)
+        borrowedGeometry = previous->m_unchangedGeometryOwner ? previous->m_unchangedGeometryOwner : previous;
     if (borrowedGeometry) {
         if (borrowedGeometry->MatchesSource(worldId, currentVersion)) {
             const bool canReuseOwnedStorage =
@@ -514,7 +527,7 @@ size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication
     }
 
     const bool fastPath =
-        frame.MatchesSource(worldId, currentVersion) && frame.m_proxies.size() == m_sceneSources.size();
+        (seedLayout || frame.MatchesSource(worldId, currentVersion)) && frame.m_proxies.size() == m_sceneSources.size();
     const bool unchangedContentAndTransforms =
         fastPath && unchangedPoseInputs && frame.m_poseRevision == m_poseRevision &&
         transformRevision == frame.m_transformRevision && contentRevision == frame.m_sourceContentRevision &&
@@ -1095,13 +1108,15 @@ void SceneRenderExtractor::CollectRenderables(RenderWorldFrame &frame)
         // Transform getters would otherwise submit one GPU readback per body.
         std::vector<Transform *> cpuPoseTransforms;
         cpuPoseTransforms.reserve(meshRenderers.size());
+        // Pose buffers are created with an initial value. Freeze each distinct
+        // source during collection, after preparing all required CPU reads.
         for (MeshRenderer *renderer : meshRenderers) {
             if (!renderer || !renderer->IsEnabled())
                 continue;
             auto *object = renderer->GetGameObject();
             if (!object || !object->IsActiveInHierarchy())
                 continue;
-            if (!renderer->GetDevicePose().HasValue() || renderer->RequiresCpuPoseForGeometry())
+            if (!renderer->GetPoseBuffer() || renderer->RequiresCpuPoseForGeometry())
                 cpuPoseTransforms.push_back(object->GetTransform());
         }
         PhysicsWorld::Instance().PrepareCpuPoseReads(cpuPoseTransforms, true);
@@ -1757,12 +1772,7 @@ void SceneRenderExtractor::EmitDrawCallsForRenderable(DrawCallResult &result, co
 
     if (renderer->HasMeshAsset()) {
         const auto &assetRef = renderer->GetMeshAssetRef();
-        auto &registry = AssetRegistry::Instance();
-        if (!registry.IsLoaded(assetRef.GetGuid()) ||
-            assetRef.GetCachedVersion() != registry.GetAssetVersion(assetRef.GetGuid()))
-            return;
-        auto meshPtr = assetRef.Get();
-        if (!meshPtr)
+        if (!assetRef || !AssetRegistry::Instance().IsVersionLoaded(assetRef.GetGuid(), assetRef.GetCachedVersion()))
             return;
         const auto geometry = renderer->GetAssetGeometry();
         if (!geometry)
@@ -1772,7 +1782,7 @@ void SceneRenderExtractor::EmitDrawCallsForRenderable(DrawCallResult &result, co
         const std::vector<SubMesh> *subMeshesPtr = &geometry->subMeshes;
         std::shared_ptr<const void> meshDataOwner = geometry;
         SkinPoseHistory::SnapshotPtr skinPose;
-        MeshIndexFormat drawIndexFormat = meshPtr->GetIndexFormat();
+        MeshIndexFormat drawIndexFormat = assetRef->GetIndexFormat();
         if (auto *skinned = source.skinnedRenderer; skinned && skinned->HasRuntimeSkinnedMesh()) {
             objVerticesPtr = &skinned->GetRuntimeSkinnedVertices();
             objIndicesPtr = &skinned->GetRuntimeSkinnedIndices();
@@ -1783,7 +1793,11 @@ void SceneRenderExtractor::EmitDrawCallsForRenderable(DrawCallResult &result, co
                 drawIndexFormat = runtimeModel->indexFormat;
             skinPose = skinned->GetRuntimeSkinPoseSnapshot();
         }
-        const auto stampGeometry = [&](DrawCall &draw) {
+        const auto stampGeometry = [&](DrawCall &draw, uint32_t primitiveIndex) {
+            // Collection already hashed both object lifetimes. A submesh only changes the primitive index.
+            draw.identity = source.identity;
+            if (draw.identity.IsValid())
+                draw.identity.primitiveIndex = primitiveIndex;
             draw.meshAssetGuid = assetRef.GetGuid();
             draw.meshRuntimeVersion = assetRef.GetCachedVersion();
             draw.meshGeometryView =
@@ -1796,7 +1810,7 @@ void SceneRenderExtractor::EmitDrawCallsForRenderable(DrawCallResult &result, co
         };
         const auto &objVertices = *objVerticesPtr;
         const auto &objIndices = *objIndicesPtr;
-        const bool gpuResidentOnly = !source.skinnedRenderer && !meshPtr->HasCpuGeometry();
+        const bool gpuResidentOnly = !source.skinnedRenderer && !assetRef->HasCpuGeometry();
         if ((objVertices.empty() || objIndices.empty()) && !gpuResidentOnly)
             return;
 
@@ -1815,7 +1829,6 @@ void SceneRenderExtractor::EmitDrawCallsForRenderable(DrawCallResult &result, co
             dc.materialSlot = 0;
             dc.objectId = structural.objectId;
             dc.layerMask = structural.layerMask;
-            dc.identity = structural.identity.MakeDrawIdentity();
             dc.frustumVisible = visible;
             dc.castsShadows = renderer->CastsShadows();
             dc.receivesShadows = renderer->ReceivesShadows();
@@ -1825,7 +1838,7 @@ void SceneRenderExtractor::EmitDrawCallsForRenderable(DrawCallResult &result, co
             dc.meshVertices = &objVertices;
             dc.meshIndices = &objIndices;
             dc.meshIndexFormat = drawIndexFormat;
-            stampGeometry(dc);
+            stampGeometry(dc, 0);
             dc.forceBufferUpdate = bufferDirty;
         } else if (submeshFilter >= 0 && static_cast<uint32_t>(submeshFilter) < subMeshCount) {
             // Single submesh mode — render only the specified submesh
@@ -1839,7 +1852,6 @@ void SceneRenderExtractor::EmitDrawCallsForRenderable(DrawCallResult &result, co
             dc.materialSlot = 0;
             dc.objectId = structural.objectId;
             dc.layerMask = structural.layerMask;
-            dc.identity = structural.identity.MakeDrawIdentity(static_cast<uint32_t>(submeshFilter));
             dc.frustumVisible = visible;
             dc.castsShadows = renderer->CastsShadows();
             dc.receivesShadows = renderer->ReceivesShadows();
@@ -1849,7 +1861,7 @@ void SceneRenderExtractor::EmitDrawCallsForRenderable(DrawCallResult &result, co
             dc.meshVertices = &objVertices;
             dc.meshIndices = &objIndices;
             dc.meshIndexFormat = drawIndexFormat;
-            stampGeometry(dc);
+            stampGeometry(dc, static_cast<uint32_t>(submeshFilter));
             dc.forceBufferUpdate = bufferDirty;
         } else {
             // One DrawCall per submesh with its own material slot
@@ -1883,7 +1895,6 @@ void SceneRenderExtractor::EmitDrawCallsForRenderable(DrawCallResult &result, co
                 dc.materialSlot = matSlot;
                 dc.objectId = structural.objectId;
                 dc.layerMask = structural.layerMask;
-                dc.identity = structural.identity.MakeDrawIdentity(si);
                 dc.frustumVisible = visible;
                 dc.castsShadows = renderer->CastsShadows();
                 dc.receivesShadows = renderer->ReceivesShadows();
@@ -1893,7 +1904,7 @@ void SceneRenderExtractor::EmitDrawCallsForRenderable(DrawCallResult &result, co
                 dc.meshVertices = &objVertices;
                 dc.meshIndices = &objIndices;
                 dc.meshIndexFormat = drawIndexFormat;
-                stampGeometry(dc);
+                stampGeometry(dc, si);
                 dc.forceBufferUpdate = firstDirty ? bufferDirty : false;
                 firstDirty = false;
             }
@@ -1919,7 +1930,7 @@ void SceneRenderExtractor::EmitDrawCallsForRenderable(DrawCallResult &result, co
         dc.materialSlot = 0;
         dc.objectId = structural.objectId;
         dc.layerMask = structural.layerMask;
-        dc.identity = structural.identity.MakeDrawIdentity();
+        dc.identity = source.identity;
         dc.frustumVisible = visible;
         dc.castsShadows = renderer->CastsShadows();
         dc.receivesShadows = renderer->ReceivesShadows();
