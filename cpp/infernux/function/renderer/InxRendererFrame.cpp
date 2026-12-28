@@ -609,7 +609,10 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     const bool allowGameViews = allowViewportViews || (gatePlayerScreen && gameFrameRate > 0 && !windowSuspended &&
                                                        sceneManager.IsPlaying() && !sceneManager.IsPaused());
     uint64_t pacedWorld = 0;
-    if (allowGameViews && syncedPlayer && syncInterval > 0 && !stepping && !needsWindowCapture) {
+    // A docked Game view uses the same live image as the Player. Separate
+    // platform windows and Scene views still own independent render turns.
+    const bool paceDockedGame = syncEditor && !sceneViewActive && !m_gui->HasPlatformWindows();
+    if (allowGameViews && (syncedPlayer || paceDockedGame) && syncInterval > 0 && !stepping && !needsWindowCapture) {
         // The live desktop image samples the latest accepted Game output at record time.
         // Keep one image ahead of FIFO, without overwriting a frame still awaiting its
         // first desktop recording. Explicit consumers and offscreen cameras remain due.
@@ -1351,13 +1354,14 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     // The startup queue can retire long before a display slot. During a scene
     // load a worker may likewise own the only missing pipeline for many host
     // iterations. Report either wait to the owner after servicing this frame.
-    const bool idleDisplay = gatePlayerScreen && !windowSuspended && !renderSubmitted && !presentation.acceptedNs;
+    const bool idleDisplay = !windowSuspended && !renderSubmitted && !presentation.acceptedNs;
+    const bool idlePlayer = gatePlayerScreen && idleDisplay;
     bool waitingForDisplayWork = false;
-    if (idleDisplay && !sceneManager.IsRuntimeWorldManagementActive()) {
+    if (idlePlayer && !sceneManager.IsRuntimeWorldManagementActive()) {
         waitingForDisplayWork =
             m_vkCore->HasQueuedPresentation() ||
             (!screenDue && m_nextPlayerScreenFrame > FrameClock::now() + std::chrono::microseconds(1750));
-    } else if (idleDisplay && !stepping && !needsWindowCapture && !HasPendingGameScreenCompletion()) {
+    } else if (idlePlayer && !stepping && !needsWindowCapture && !HasPendingGameScreenCompletion()) {
         waitingForDisplayWork = std::any_of(m_scheduledViews.begin(), m_scheduledViews.end(), [](const auto &view) {
             return view.waitingForResult && view.graph->HasPendingPipelines();
         });
