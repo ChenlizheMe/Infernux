@@ -711,7 +711,7 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
     size_t surfaceCount = 0;
     bool needsParentRows = false;
     for (const auto &actor : actors) {
-        surfaceCount += actor.colliders.size();
+        surfaceCount += actor.localLeaves ? actor.localLeaves->size() : actor.colliders.size();
         needsParentRows |= actor.articulation && actor.articulation->parentObjectId != 0;
     }
     if (needsParentRows) {
@@ -798,8 +798,10 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
         }
         bodies.push_back(std::move(body));
 
-        CollectPhysicsShapeLeavesInto(*actor.shape, static_cast<uint32_t>(actor.colliders.size()), leaves);
-        for (const auto &[leaf, member] : leaves) {
+        if (!actor.localLeaves)
+            CollectPhysicsShapeLeavesInto(*actor.shape, static_cast<uint32_t>(actor.colliders.size()), leaves);
+        const auto &localLeaves = actor.localLeaves ? *actor.localLeaves : leaves;
+        for (const auto &[leaf, member] : localLeaves) {
             const auto &surface = actor.colliders[member];
             auto &shape = collision.emplace_back();
             const auto kind = CookGeometry(leaf, shape, cache);

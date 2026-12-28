@@ -161,6 +161,7 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
     StepBuilder b(host, target, worlds, independentScene ? &initialWorlds : nullptr, programs != nullptr);
     b.sharedConvexSource = handoff.sharedConvexSource;
     b.sharedConvexModel = handoff.sharedConvexModel;
+    b.previousAvbdColors = &handoff.singleWorldAvbdColors;
     b.reusableScratchPorts = handoff.reusableScratchPorts.get();
     if (b.reusableScratchPorts) {
         b.scratchPortSlots.reserve(b.reusableScratchPorts->size());
@@ -1490,6 +1491,9 @@ PreparedInxPhyGpuStep InxPhyGpuStep::Build(rhi::ComputeHost &host, ShaderCodeTar
         step->m_sharedConvexSource = collision->sharedConvexData;
         step->m_convexModelBuffer = buffers[b.convexModelSlot];
     }
+    step->m_singleWorldAvbdColors.reserve(b.singleWorldAvbdColorSlots.size());
+    for (const auto slot : b.singleWorldAvbdColorSlots)
+        step->m_singleWorldAvbdColors.push_back(buffers[slot]);
     if (!b.scratchPortSlots.empty()) {
         auto scratch = std::make_shared<InxPhyGpuStateHandoff::ScratchPorts>();
         scratch->reserve(b.scratchPortSlots.size());

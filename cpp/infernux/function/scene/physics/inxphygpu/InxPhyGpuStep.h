@@ -402,6 +402,9 @@ struct InxPhyGpuStateHandoff
     std::shared_ptr<rhi::ComputeBuffer> sharedConvexModel{};
     using ScratchPorts = std::vector<std::pair<std::string, std::shared_ptr<rhi::ComputeBuffer>>>;
     std::shared_ptr<const ScratchPorts> reusableScratchPorts{};
+    // Indexed by AVBD color. Only the single-world uniforms are independent of model size.
+    using SingleWorldAvbdColors = std::vector<std::shared_ptr<rhi::ComputeBuffer>>;
+    SingleWorldAvbdColors singleWorldAvbdColors{};
 };
 
 /// Resident state and fixed-step work for worlds that share one compiled model.
@@ -565,6 +568,14 @@ class InxPhyGpuStep
     ReusableScratchPorts() const noexcept
     {
         return m_reusableScratchPorts;
+    }
+    [[nodiscard]] InxPhyGpuStateHandoff::SingleWorldAvbdColors FrozenSingleWorldAvbdColors() const
+    {
+        InxPhyGpuStateHandoff::SingleWorldAvbdColors colors;
+        colors.reserve(m_singleWorldAvbdColors.size());
+        for (const auto &buffer : m_singleWorldAvbdColors)
+            colors.push_back(buffer->Freeze());
+        return colors;
     }
 
     [[nodiscard]] PhysicsGpuJointMotionRead PrepareJointMotion(const PhysicsGpuPoseSource &source,
@@ -794,6 +805,7 @@ class InxPhyGpuStep
     std::shared_ptr<const std::vector<ModelWords>> m_sharedConvexSource;
     std::shared_ptr<rhi::ComputeBuffer> m_convexModelBuffer;
     std::shared_ptr<const InxPhyGpuStateHandoff::ScratchPorts> m_reusableScratchPorts;
+    InxPhyGpuStateHandoff::SingleWorldAvbdColors m_singleWorldAvbdColors;
     ModelDimensions m_dimensions{};
     ShaderCodeTarget m_shaderTarget{ShaderCodeTarget::SpirV};
     mutable std::unordered_map<uint64_t, VramSnapshotTemplate> m_vramSnapshots;

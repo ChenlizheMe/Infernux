@@ -199,7 +199,7 @@ bool MaterialPipelineManager::ReconfigureSampleCount(VkSampleCountFlagBits sampl
         size_t hash = data->material->GetPipelineHash();
         hash = FoldPassPipelineHash(
             hash, newDefault,
-            ShaderProgramVariantKey{data->programKey, ShaderCompileTarget::Forward, m_shaderDeviceContractKey});
+            ShaderProgramVariantKeyHash{}({data->programKey, ShaderCompileTarget::Forward, m_shaderDeviceContractKey}));
         if (data->pipeline != VK_NULL_HANDLE)
             preparePipeline(hash, data->shaderProgram, data->material->GetRenderState(), newDefault);
         prepared.forward.emplace(name, std::make_pair(data->pipeline, hash));
@@ -400,10 +400,10 @@ bool MaterialPipelineManager::IsMaterialDescriptorSetCompatible(const ShaderProg
 }
 
 size_t MaterialPipelineManager::FoldPassPipelineHash(size_t baseHash, const MaterialPassPipelineDescriptor &pipeline,
-                                                     const ShaderProgramVariantKey &programKey)
+                                                     size_t programHash)
 {
     HashCombine(baseHash, MaterialPassPipelineDescriptorHash{}(pipeline));
-    HashCombine(baseHash, ShaderProgramVariantKeyHash{}(programKey));
+    HashCombine(baseHash, programHash);
     return baseHash;
 }
 
@@ -434,8 +434,8 @@ MaterialPipelineManager::GetOrCreatePassRenderData(std::shared_ptr<InxMaterial> 
         return nullptr;
     }
 
-    const ShaderProgramVariantKey programKey = program.GetVariantKey();
-    MaterialPassRenderDataKey key{material->GetMaterialKey(), programKey, pipeline, material->GetRenderState().Hash()};
+    MaterialPassRenderDataKey key{material->GetMaterialKey(), program.GetVariantKey(), pipeline,
+                                  material->GetRenderState().Hash()};
     auto existing = m_passRenderDataMap.find(key);
     if (existing != m_passRenderDataMap.end() && existing->second && existing->second->isValid) {
         auto &cached = *existing->second;
@@ -459,7 +459,7 @@ MaterialPipelineManager::GetOrCreatePassRenderData(std::shared_ptr<InxMaterial> 
     data->shaderProgram = std::move(programPublication);
     data->pipelineLayout = program.GetPipelineLayout();
     data->descriptorSet = forward->descriptorSet;
-    data->pipelineHash = FoldPassPipelineHash(material->GetPipelineHash(), pipeline, programKey);
+    data->pipelineHash = FoldPassPipelineHash(material->GetPipelineHash(), pipeline, program.GetVariantKeyHash());
 
     data->pipeline =
         AcquireScenePipeline(data->pipelineHash, data->shaderProgram, material->GetRenderState(), pipeline);
@@ -494,7 +494,7 @@ MaterialPipelineManager::GetOrCreateRenderData(std::shared_ptr<InxMaterial> mate
     size_t currentHash = material->GetPipelineHash();
     currentHash = FoldPassPipelineHash(
         currentHash, GetDefaultPassPipelineDescriptor(),
-        ShaderProgramVariantKey{programKey, ShaderCompileTarget::Forward, m_shaderDeviceContractKey});
+        ShaderProgramVariantKeyHash{}({programKey, ShaderCompileTarget::Forward, m_shaderDeviceContractKey}));
 
     // A changed configuration is prepared transactionally below. The current
     // generation stays active until both the new pipeline and descriptor set
@@ -617,7 +617,7 @@ bool MaterialPipelineManager::PrepareScenePassPipeline(const InxMaterial &materi
                                                        const ShaderProgramPublication &program,
                                                        const MaterialPassPipelineDescriptor &pass)
 {
-    const auto hash = FoldPassPipelineHash(materialHash, pass, program->GetVariantKey());
+    const auto hash = FoldPassPipelineHash(materialHash, pass, program->GetVariantKeyHash());
     if (const auto cached = m_pipelineCache.find(hash); cached != m_pipelineCache.end() && cached->second) {
         const auto progIt = m_pipelinePrograms.find(hash);
         if (progIt == m_pipelinePrograms.end() || progIt->second.get() == program.get()) {
@@ -790,12 +790,10 @@ VkPipeline MaterialPipelineManager::CreatePipelineWithProgram(const ShaderProgra
     return pipeline;
 }
 
-bool MaterialPipelineManager::RefreshMaterialBindings(const InxMaterial &material)
+bool MaterialPipelineManager::RefreshMaterialBindings(const InxMaterial &material, MaterialRenderData &data)
 {
-    const auto forward = m_renderDataMap.find(material.GetMaterialKey());
-    if (forward == m_renderDataMap.end() || !forward->second || !forward->second->shaderProgram)
+    if (!data.shaderProgram)
         return false;
-    auto &data = *forward->second;
     auto *descriptor = m_descriptorManager.GetOrCreateDescriptorSet(material, *data.shaderProgram);
     if (!descriptor || !descriptor->isValid)
         return false;

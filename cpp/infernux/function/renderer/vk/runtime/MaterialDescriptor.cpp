@@ -323,7 +323,7 @@ MaterialDescriptorManager::ResolveExplicitTextureBinding(const std::string &text
 MaterialDescriptorSet *MaterialDescriptorManager::GetOrCreateDescriptorSet(const InxMaterial &material,
                                                                            const ShaderProgram &program)
 {
-    const std::string materialName = material.GetMaterialKey();
+    const auto &materialKey = material.GetMaterialKey();
 
     VkDescriptorSetLayout requiredLayout = program.GetDescriptorSetLayout(0);
     if (requiredLayout == VK_NULL_HANDLE) {
@@ -357,7 +357,7 @@ MaterialDescriptorSet *MaterialDescriptorManager::GetOrCreateDescriptorSet(const
     }
 
     // Check if already exists AND uses the same layout
-    auto it = m_descriptorSets.find(materialName);
+    auto it = m_descriptorSets.find(materialKey);
     if (it != m_descriptorSets.end() && it->second->isValid) {
         const MaterialUBOLayout *requiredMaterialLayout = program.GetMaterialUBOLayout();
         const MaterialUBOLayout *requiredVertexMaterialLayout = program.GetVertexMaterialUBOLayout();
@@ -377,7 +377,7 @@ MaterialDescriptorSet *MaterialDescriptorManager::GetOrCreateDescriptorSet(const
             hasSameTextureABI && hasSameStorageBuffers) {
             return it->second.get();
         } else {
-            INXLOG_INFO("Material '", materialName, "' descriptor requirements changed, recreating descriptor set");
+            INXLOG_INFO("Material '", materialKey, "' descriptor requirements changed, recreating descriptor set");
             auto staleEntry = std::shared_ptr<MaterialDescriptorSet>(std::move(it->second));
             if (staleEntry && staleEntry->descriptorSet != VK_NULL_HANDLE) {
                 m_liveDescriptorHandles.erase(reinterpret_cast<uint64_t>(staleEntry->descriptorSet));
@@ -388,6 +388,7 @@ MaterialDescriptorSet *MaterialDescriptorManager::GetOrCreateDescriptorSet(const
     }
 
     // Create new descriptor set
+    std::string materialName = materialKey;
     auto matDescSet = std::make_unique<MaterialDescriptorSet>();
     matDescSet->layout = requiredLayout; // Track which layout we're using
     matDescSet->bindings = program.GetDescriptorBindings();
@@ -596,7 +597,7 @@ MaterialDescriptorSet *MaterialDescriptorManager::GetOrCreateDescriptorSet(const
     matDescSet->isValid = true;
 
     MaterialDescriptorSet *result = matDescSet.get();
-    m_descriptorSets[materialName] = std::move(matDescSet);
+    m_descriptorSets[std::move(materialName)] = std::move(matDescSet);
 
     return result;
 }

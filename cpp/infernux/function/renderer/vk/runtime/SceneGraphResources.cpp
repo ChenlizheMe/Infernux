@@ -200,17 +200,9 @@ bool SceneRenderGraph::PrepareMeshPipelines()
             hints.push_back(source->CaptureRenderPublication());
         }
     }
-    // The same immutable material appears in several passes and in both
-    // vertex variants. Resolve its Forward data once per preparation. A
-    // pipeline replacement invalidates borrowed pointers even within this call.
-    struct PreparedMaterial
-    {
-        std::array<size_t, 2> visited{};
-        MaterialRenderData *forward = nullptr;
-        uint64_t generation = 0;
-        std::optional<size_t> hash;
-    };
-    std::unordered_map<std::shared_ptr<InxMaterial>, PreparedMaterial> prepared;
+    InxVkCoreModular::PreparedMeshMaterials prepared;
+    if (stableWorldDraws && m_cachedMaterialResourceScan.valid)
+        prepared.reserve(m_cachedMaterialResourceScan.uniqueMaterials.size());
     const auto &pipelineManager = core.GetMaterialPipelineManager();
     bool ready = true;
     const auto &draws = GetCachedDrawCalls();
@@ -234,7 +226,8 @@ bool SceneRenderGraph::PrepareMeshPipelines()
         if (shadow) {
             const auto &shadowDraws = HasCachedShadowDrawCalls() ? GetCachedShadowDrawCalls() : draws;
             ready &= core.PrepareShadowCasterPipelines(shadowDraws, command->queueMin, command->queueMax,
-                                                       rhi::ToVkFormat(contract.attachments.depthFormat));
+                                                       rhi::ToVkFormat(contract.attachments.depthFormat), prepared,
+                                                       passIndex + 1);
             continue;
         }
         const auto descriptor = m_pythonMaterialPasses.find(pass.name);
@@ -268,15 +261,9 @@ bool SceneRenderGraph::PrepareMeshPipelines()
         }
 
         const auto prepareVariant = [&](const std::shared_ptr<InxMaterial> &material, bool visible,
-                                        PreparedMaterial &entry) {
-            if (!entry.forward || entry.generation != pipelineManager.GetPipelinePublicationGeneration() ||
-                !material->IsRenderPublication() || material->IsPipelineDirty()) {
-                entry.forward = core.ResolveMeshMaterial(material);
-                if (!entry.forward)
-                    return true;
-                entry.generation = pipelineManager.GetPipelinePublicationGeneration();
-                entry.hash.reset();
-            }
+                                        InxVkCoreModular::PreparedMeshMaterial &entry) {
+            if (!entry.Resolve(core, material))
+                return true;
             bool available = core.PrepareMeshPassPipeline(*material, *entry.forward, entry.hash, activeDescriptor,
                                                           visible, command->materialFilter);
             if (hasDepthPrepass && material->GetRenderState().depthWriteEnable)
@@ -284,10 +271,16 @@ bool SceneRenderGraph::PrepareMeshPipelines()
                                                           visible, command->materialFilter);
             return available;
         };
+        const InxMaterial *previousMaterial = nullptr;
+        InxVkCoreModular::PreparedMeshMaterial *previousEntry = nullptr;
         const auto prepare = [&](const std::shared_ptr<InxMaterial> &material, bool visible) {
             if (!material)
                 return;
-            auto &entry = prepared[material];
+            if (previousMaterial != material.get()) {
+                previousMaterial = material.get();
+                previousEntry = &prepared[material];
+            }
+            auto &entry = *previousEntry;
             if (entry.visited[visible] == passIndex + 1)
                 return;
             entry.visited[visible] = passIndex + 1;
@@ -310,7 +303,7 @@ bool SceneRenderGraph::PrepareMeshPipelines()
                 if (!SceneDrawMatchesSource(material->GetRenderQueue(), material->GetPassTag(), command->queueMin,
                                             command->queueMax, command->passTag, false))
                     continue;
-                PreparedMaterial hint;
+                InxVkCoreModular::PreparedMeshMaterial hint;
                 (void)prepareVariant(material, false, hint);
                 if (usesUnorderedVisible)
                     (void)prepareVariant(material, true, hint);
@@ -350,13 +343,14 @@ bool SceneRenderGraph::PrepareMeshPipelines()
     if (!m_worldUIDepthPipelinePasses.empty()) {
         const auto &depthDraws = stableWorldDraws ? m_appliedPlan->world->DrawCalls().drawCalls : draws;
         const auto *instances = !uploadingGeometry && meshes && meshes->active ? meshes : nullptr;
+        size_t visit = m_pythonGraphDesc.passes.size();
         for (const auto id : m_backend->viewGraph.CompiledPassOrder()) {
             const auto found = m_worldUIDepthPipelinePasses.find(id);
             if (found == m_worldUIDepthPipelinePasses.end())
                 continue;
             const auto &replay = found->second;
             const bool usesVisiblePrepass = replay.excludedObjectId == 0 && UsesUnorderedSceneMeshBatches(replay.draw);
-            std::array<std::unordered_set<const InxMaterial *>, 2> materials;
+            ++visit;
             for (const auto &draw : depthDraws) {
                 if ((!stableWorldDraws && !draw.frustumVisible) || draw.objectId == replay.excludedObjectId ||
                     DrawSetForDomain(draw.identity.domain) != RenderDrawSet::Scene)
@@ -366,12 +360,20 @@ bool SceneRenderGraph::PrepareMeshPipelines()
                     !SceneDrawMatchesSource(material->GetRenderQueue(), material->GetPassTag(), replay.draw.queueMin,
                                             replay.draw.queueMax, replay.draw.passTag, false))
                     continue;
-                if (materials[0].insert(material.get()).second)
-                    ready &= core.PrepareMeshPassPipeline(material, replay.target, false, replay.draw.materialFilter);
-                if (usesVisiblePrepass && (uploadingGeometry || instances) &&
-                    materials[1].insert(material.get()).second) {
-                    ready &= core.PrepareMeshPassPipeline(material, replay.target, true, replay.draw.materialFilter);
-                }
+                // Both variants have the same eligibility in a replay. The
+                // visible variant remains conditional on its instance stream.
+                auto &entry = prepared[material];
+                if (entry.visited[0] == visit)
+                    continue;
+                entry.visited[0] = visit;
+                const auto prepareDepth = [&](bool visible) {
+                    if (auto *forward = entry.Resolve(core, material))
+                        ready &= core.PrepareMeshPassPipeline(*material, *forward, entry.hash, replay.target, visible,
+                                                              replay.draw.materialFilter);
+                };
+                prepareDepth(false);
+                if (usesVisiblePrepass && (uploadingGeometry || instances))
+                    prepareDepth(true);
             }
         }
     }

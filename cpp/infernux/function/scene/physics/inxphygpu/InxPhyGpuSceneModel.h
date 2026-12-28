@@ -16,6 +16,11 @@
 #include <variant>
 #include <vector>
 
+namespace infernux
+{
+struct PhysicsShapeLeaf;
+}
+
 namespace infernux::physics::inxphygpu
 {
 
@@ -103,6 +108,8 @@ struct InxPhyGpuSceneActor
     uint32_t frozenAxes = 0; // World-space COM translation, then world-space rotation.
     uint32_t collisionDetectionMode = 0;
     std::optional<InxPhyGpuArticulationLink> articulation{};
+    // Root center-of-mass space. No world pose, material or model-row dependencies.
+    std::shared_ptr<const std::vector<PhysicsShapeLeaf>> localLeaves;
 };
 
 struct InxPhyGpuSceneSurfaceIdentity

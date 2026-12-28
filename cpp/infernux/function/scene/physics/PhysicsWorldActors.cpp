@@ -8,6 +8,7 @@
 #include <Jolt/Physics/Collision/Shape/EmptyShape.h>
 #include "../ArticulationBody.h"
 #include "../Joint.h"
+#include "PhysicsShapeLeaves.h"
 #include "PhysicsWorldInternal.h"
 
 namespace infernux
@@ -850,9 +851,8 @@ PhysicsWorld::CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain, bool consumeRest
         const PhysicsActorData *actor;
     };
     std::vector<ActorRow> actorsByOwner;
-    actorsByOwner.reserve(domain.bodyIds.size());
-    for (const auto id : domain.bodyIds) {
-        auto &binding = domain.bodyActors.at(id);
+    actorsByOwner.reserve(domain.bodyActors.size());
+    for (auto &[id, binding] : domain.bodyActors) {
         const auto &actor = store.GetActor(binding.actor);
         if (actor.bodyInBroadphase && !actor.sceneSuspended)
             actorsByOwner.push_back({actor.owner->GetID(), id, &binding, &actor});
@@ -904,6 +904,14 @@ PhysicsWorld::CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain, bool consumeRest
         } else {
             auto prepared = PrepareInxPhyGpuSceneActor(*author);
             if (canCacheCapture) {
+                // Only the compound/decorator traversal depends on subshape paths. These
+                // authored shapes are immutable for the lifetime of this shape revision.
+                const auto type = author->shape->GetSubType();
+                if (type == JPH::EShapeSubType::StaticCompound || type == JPH::EShapeSubType::RotatedTranslated) {
+                    prepared.actor.localLeaves =
+                        std::make_shared<const std::vector<PhysicsShapeLeaf>>(CollectPhysicsShapeLeaves(
+                            *author->shape, static_cast<uint32_t>(prepared.actor.colliders.size())));
+                }
                 binding.cachedGpuCapture = std::make_shared<CachedGpuActorCapture>(
                     CachedGpuActorCapture{author, binding.stagedShapeRevision, authorGravity, prepared});
             } else {

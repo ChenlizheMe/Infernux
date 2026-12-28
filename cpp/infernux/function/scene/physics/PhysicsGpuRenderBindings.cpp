@@ -358,16 +358,24 @@ struct HierarchyComparison
     }
 };
 
-std::vector<uint8_t> CurrentHierarchy(const Snapshot &snapshot)
+enum class NodeState : uint8_t
 {
-    std::vector<uint8_t> current(snapshot.transforms.size(), 0);
+    Changed,
+    Inactive,
+    Active
+};
+
+std::vector<NodeState> CurrentHierarchy(const Snapshot &snapshot)
+{
+    std::vector<NodeState> current(snapshot.transforms.size(), NodeState::Changed);
     auto &store = TransformECSStore::Instance();
     const bool checkFrameCache = store.IsFrameCacheActive() && store.HasUncommittedPoseWrites();
     // Capture stores parents first. A changed ancestor invalidates every
     // descendant in this one pass instead of being checked for each mesh.
     for (size_t index = 0; index < snapshot.transforms.size(); ++index) {
         const auto &value = snapshot.transforms[index];
-        if ((value.parent != NoNode && !current[value.parent]) || value.reference.GetComponent() != value.identity)
+        const auto parentState = value.parent == NoNode ? NodeState::Active : current[value.parent];
+        if (parentState == NodeState::Changed || value.reference.GetComponent() != value.identity)
             continue;
         auto *object = value.identity->GetGameObject();
         const auto handle = value.identity->GetECSHandle();
@@ -381,7 +389,8 @@ std::vector<uint8_t> CurrentHierarchy(const Snapshot &snapshot)
         const auto *parent = value.identity->GetParent();
         if (parent != (value.parent == NoNode ? nullptr : snapshot.transforms[value.parent].identity))
             continue;
-        current[index] = 1;
+        current[index] =
+            parentState == NodeState::Active && object->IsActive() ? NodeState::Active : NodeState::Inactive;
     }
     return current;
 }
@@ -422,7 +431,6 @@ struct PhysicsGpuRenderBindings::Impl
 
     struct CaptureTransformSlot
     {
-        uint32_t activeStamp = 0;
         uint32_t ancestryStamp = 0;
         Transform *parent = nullptr;
         PhysicsActorHandle actor;
@@ -433,11 +441,10 @@ struct PhysicsGpuRenderBindings::Impl
     };
     std::vector<CaptureTransformSlot> captureSlots;
     std::vector<Transform *> ancestryPath;
-    std::vector<const GameObject *> activePath;
+    size_t previousTransformCount = 0;
     uint32_t captureStamp = 0;
 
-    // The hierarchy can change between capturing and publishing a GPU job.
-    // Reuse the slot storage, but scope each active-state cache to one live walk.
+    // Reuse the slot storage, but scope actor and activation state to one live walk.
     void BeginHierarchy()
     {
         if (++captureStamp == 0) {
@@ -452,31 +459,6 @@ struct PhysicsGpuRenderBindings::Impl
         if (index >= captureSlots.size())
             captureSlots.resize(static_cast<size_t>(index) + 64u);
         return captureSlots[index];
-    }
-
-    bool IsActive(const GameObject *object)
-    {
-        if (!object)
-            return false;
-        if (!object->GetParent())
-            return object->IsActive();
-        activePath.clear();
-        bool active = true;
-        for (const auto *ancestor = object; ancestor; ancestor = ancestor->GetParent()) {
-            const auto &slot = Slot(ancestor->GetTransform());
-            if (slot.activeStamp == captureStamp) {
-                active = slot.isActive;
-                break;
-            }
-            activePath.push_back(ancestor);
-        }
-        for (auto it = activePath.rbegin(); it != activePath.rend(); ++it) {
-            active = active && (*it)->IsActive();
-            auto &slot = Slot((*it)->GetTransform());
-            slot.activeStamp = captureStamp;
-            slot.isActive = active;
-        }
-        return active;
     }
 
     static void ClearOwned(MeshRenderer *identity, const Entry &entry)
@@ -524,20 +506,24 @@ PhysicsGpuRenderBindings::Capture(RuntimeWorld &world, uint64_t bodyIdentityRevi
             path.push_back(ancestor);
             ancestor = ancestor->GetParent();
         }
+        bool active = !ancestor || m_impl->Slot(ancestor).isActive;
+        bool hasActor = ancestor && m_impl->Slot(ancestor).hasActor;
         for (auto it = path.rbegin(); it != path.rend(); ++it) {
             auto *current = *it;
-            auto *parentTf = current->GetParent();
-            const bool parentHasActor = parentTf && m_impl->Slot(parentTf).hasActor;
-            const auto actor = physics.FindActor(current->GetGameObject());
+            auto *object = current->GetGameObject();
+            active = active && object && object->IsActive();
+            const auto actor = active ? physics.FindActor(object) : PhysicsActorHandle{};
             const bool ownActor = physics.IsValid(actor);
-            const uint32_t bodyId = ownActor ? physics.GetActor(actor).bodyId : UINT32_MAX;
+            hasActor = hasActor || ownActor;
             auto &slot = m_impl->Slot(current);
             slot.ancestryStamp = stamp;
-            slot.parent = parentTf;
+            slot.parent = ancestor;
             slot.actor = actor;
-            slot.bodyId = bodyId;
+            slot.bodyId = ownActor ? physics.GetActor(actor).bodyId : UINT32_MAX;
             slot.snapshotIndex = NoNode;
-            slot.hasActor = ownActor || parentHasActor;
+            slot.isActive = active;
+            slot.hasActor = hasActor;
+            ancestor = current;
         }
         return m_impl->Slot(transform);
     };
@@ -548,7 +534,7 @@ PhysicsGpuRenderBindings::Capture(RuntimeWorld &world, uint64_t bodyIdentityRevi
         const auto &pub = *m_impl->published;
         const auto validHierarchy = CurrentHierarchy(pub);
         bool hierarchyIntact =
-            std::all_of(validHierarchy.begin(), validHierarchy.end(), [](uint8_t v) { return v != 0; });
+            std::find(validHierarchy.begin(), validHierarchy.end(), NodeState::Changed) == validHierarchy.end();
         if (hierarchyIntact && pub.meshRendererVersion == currentRendererVersion &&
             pub.renderContentRevision == currentContentRevision && m_impl->entries.size() == pub.renderers.size()) {
             return m_impl->published;
@@ -560,10 +546,11 @@ PhysicsGpuRenderBindings::Capture(RuntimeWorld &world, uint64_t bodyIdentityRevi
                     continue;
                 auto *object = renderer->GetGameObject();
                 if (!object || !object->GetScene() || object->GetScene()->GetRuntimeWorld() != &world ||
-                    !m_impl->IsActive(object) || renderer->RequiresCpuPoseForGeometry())
+                    renderer->RequiresCpuPoseForGeometry())
                     continue;
                 const auto &pose = renderer->GetPoseBuffer();
-                if ((pose && pose != m_impl->source) || !captureAncestry(object->GetTransform()).hasActor)
+                const auto &slot = captureAncestry(object->GetTransform());
+                if ((pose && pose != m_impl->source) || !slot.isActive || !slot.hasActor)
                     continue;
                 if (matchedRenderers >= pub.renderers.size()) {
                     hierarchyIntact = false;
@@ -590,7 +577,9 @@ PhysicsGpuRenderBindings::Capture(RuntimeWorld &world, uint64_t bodyIdentityRevi
     snapshot->renderContentRevision = currentContentRevision;
     snapshot->lifetime = m_impl->lifetime;
     snapshot->renderers.reserve(renderers.size());
-    snapshot->transforms.reserve(m_impl->entries.size());
+    // A renderer count is not a bound on the number of ancestors. Allow for
+    // small bursts of new children without moving all retained references.
+    snapshot->transforms.reserve(std::max(m_impl->previousTransformCount, m_impl->entries.size()) + 64u);
     const auto captureTransform = [&](Transform *transform) -> uint32_t {
         path.clear();
         uint32_t parentIndex = NoNode;
@@ -606,7 +595,7 @@ PhysicsGpuRenderBindings::Capture(RuntimeWorld &world, uint64_t bodyIdentityRevi
         for (auto it = path.rbegin(); it != path.rend(); ++it) {
             auto *current = *it;
             auto &capturedAncestry = m_impl->Slot(current);
-            Snapshot::TransformValue value;
+            auto &value = snapshot->transforms.emplace_back();
             value.identity = current;
             value.reference = PhysicsTargetReference(current);
             value.parent = parentIndex;
@@ -628,8 +617,7 @@ PhysicsGpuRenderBindings::Capture(RuntimeWorld &world, uint64_t bodyIdentityRevi
                     value.rotation = current->GetLocalRotation();
             }
             value.authored = transforms.GetAuthoredPoseRevision(handle);
-            parentIndex = static_cast<uint32_t>(snapshot->transforms.size());
-            snapshot->transforms.push_back(std::move(value));
+            parentIndex = static_cast<uint32_t>(snapshot->transforms.size() - 1u);
             capturedAncestry.snapshotIndex = parentIndex;
         }
         return parentIndex;
@@ -639,20 +627,24 @@ PhysicsGpuRenderBindings::Capture(RuntimeWorld &world, uint64_t bodyIdentityRevi
             continue;
         auto *object = renderer->GetGameObject();
         if (!object || !object->GetScene() || object->GetScene()->GetRuntimeWorld() != &world ||
-            !m_impl->IsActive(object))
+            renderer->RequiresCpuPoseForGeometry())
             continue;
-        const auto existing = m_impl->entries.find(renderer);
+        const auto &slot = captureAncestry(object->GetTransform());
+        if (!slot.isActive || !slot.hasActor)
+            continue;
         const auto &source = renderer->GetPoseBuffer();
-        if (source && (existing == m_impl->entries.end() || existing->second.reference.GetComponent() != renderer ||
-                       source != existing->second.source))
-            continue; // Explicit user/NN pose bindings have priority.
-        if (renderer->RequiresCpuPoseForGeometry() || !captureAncestry(object->GetTransform()).hasActor)
-            continue;
+        if (source) {
+            const auto existing = m_impl->entries.find(renderer);
+            if (existing == m_impl->entries.end() || source != existing->second.source ||
+                existing->second.reference.GetComponent() != renderer)
+                continue; // Explicit user/NN pose bindings have priority.
+        }
         const auto transform = captureTransform(object->GetTransform());
         snapshot->renderers.push_back({renderer, PhysicsTargetReference(renderer), transform,
                                        renderer->GetSubmeshIndex() >= 0 ? renderer->GetMeshPivotOffset() : glm::vec3(0),
                                        renderer->GetLocalBoundsMin(), renderer->GetLocalBoundsMax()});
     }
+    m_impl->previousTransformCount = snapshot->transforms.size();
     if (m_impl->published && SameSnapshot(*snapshot, *m_impl->published))
         return m_impl->published;
     return snapshot;
@@ -846,7 +838,6 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
     m_impl->publishedBindings.reset();
     auto &physics = PhysicsECSStore::Instance();
     const auto currentHierarchy = CurrentHierarchy(snapshot);
-    m_impl->BeginHierarchy();
     HierarchyComparison comparison;
     struct PendingBinding
     {
@@ -870,10 +861,20 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
         const auto &captured = snapshot.renderers[target.renderer];
         auto *renderer = captured.identity;
         if (captured.reference.GetComponent() != renderer || !renderer->IsEnabled() ||
-            !m_impl->IsActive(renderer->GetGameObject()) || renderer->RequiresCpuPoseForGeometry() ||
-            !physics.IsValid(target.actor) || physics.GetActor(target.actor).bodyId != target.bodyId) {
+            renderer->RequiresCpuPoseForGeometry() || !physics.IsValid(target.actor) ||
+            physics.GetActor(target.actor).bodyId != target.bodyId) {
             continue;
         }
+        // Activation was evaluated parent-first at publication. A reparented
+        // or transferred renderer still needs a walk of its new live hierarchy.
+        const auto state = currentHierarchy[captured.transform];
+        auto *object = renderer->GetGameObject();
+        if (!object)
+            continue;
+        const bool inPlace =
+            state != NodeState::Changed && object->GetTransform() == snapshot.transforms[captured.transform].identity;
+        if (inPlace ? state != NodeState::Active : !object->IsActiveInHierarchy())
+            continue;
         auto found = m_impl->entries.find(renderer);
         if (found != m_impl->entries.end() && !found->second.reference.SameComponentIdentity(captured.reference))
             found = m_impl->entries.end();
@@ -888,7 +889,7 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
         const auto pivot = renderer->GetSubmeshIndex() >= 0 ? renderer->GetMeshPivotOffset() : glm::vec3(0);
         const auto currentContinuity = m_impl->continuity.find(target.bodyId);
         if (pivot != captured.pivot || renderer->GetLocalBoundsMin() != captured.boundsMin ||
-            renderer->GetLocalBoundsMax() != captured.boundsMax || !currentHierarchy[captured.transform] ||
+            renderer->GetLocalBoundsMax() != captured.boundsMax || state == NodeState::Changed ||
             Continuity(snapshot, target.bodyId) !=
                 (currentContinuity != m_impl->continuity.end() ? currentContinuity->second : 0)) {
             allPublished = false;
@@ -1002,6 +1003,7 @@ void PhysicsGpuRenderBindings::Clear() noexcept
     for (const auto &[renderer, entry] : m_impl->entries)
         Impl::ClearOwned(renderer, entry);
     m_impl->entries.clear();
+    m_impl->previousTransformCount = 0;
     m_impl->continuity.clear();
     m_impl->source.reset();
     m_impl->prepared.reset();

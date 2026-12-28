@@ -1312,6 +1312,8 @@ ContactResponse AppendAvbdSolver(StepBuilder &b, const InxPhyGpuModel &model, co
     b.dispatches.push_back(std::move(finalizeLeaders));
     std::vector<ComputeWorkDispatch> primalSweep, stabilizationSweep;
     const auto sweepSize = std::min(colors, blocks);
+    if (b.worlds == 1)
+        b.singleWorldAvbdColorSlots.reserve(sweepSize);
     primalSweep.reserve(sweepSize);
     if (stabilizePose)
         stabilizationSweep.reserve(sweepSize);
@@ -1319,8 +1321,9 @@ ContactResponse AppendAvbdSolver(StepBuilder &b, const InxPhyGpuModel &model, co
     // Up to twelve blocks therefore finish coloring within twelve rounds without overflow.
     for (uint32_t color = 0; color < sweepSize; ++color) {
         const bool overflow = color + 1 == colors;
-        const ModelWords options{color, model.dimensions.layout[3], 0, 0};
-        const auto uniform = b.Seed("avbdColor" + std::to_string(color), 4, &options, 1, BufferUsageFlags::Uniform);
+        const auto uniform = b.BindAvbdColor(color, model.dimensions.layout[3]);
+        if (b.worlds == 1)
+            b.singleWorldAvbdColorSlots.push_back(uniform);
         const auto solveColor = [&](const char *entry, uint32_t rowState) {
             return indirect("contact_avbd_primal", entry, color,
                             {{0, cfg.settings, R},

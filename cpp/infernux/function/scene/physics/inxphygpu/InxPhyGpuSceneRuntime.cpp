@@ -353,7 +353,8 @@ struct InxPhyGpuSceneLayout
         uint32_t geometry;
         PhysicsGpuBoxAuthor shape;
     };
-    std::vector<std::vector<BoxGeometry>> boxes;
+    std::vector<uint32_t> boxOffsets;
+    std::vector<BoxGeometry> boxes;
     std::vector<PhysicsGpuMotionBinding> motion;
     std::vector<Drive> drive;
     std::vector<uint32_t> articulationDriveOffsets;
@@ -691,7 +692,8 @@ PhysicsGpuBoxExport InxPhyGpuFixedPublication::GatherBoxes(uint32_t world, const
         const auto row = layout.BodyRow(bodies[index]);
         if (!row)
             throw std::invalid_argument("inxphygpu box selection requires an accepted body in the selected world");
-        for (const auto &box : m_layout->boxes[*row])
+        for (uint32_t i = m_layout->boxOffsets[*row]; i < m_layout->boxOffsets[*row + 1]; ++i) {
+            const auto &box = m_layout->boxes[i];
             if (includeTriggers || !box.shape.trigger) {
                 auto author = box.shape;
                 const auto material = m_layout->Material(world, box.geometry);
@@ -699,6 +701,7 @@ PhysicsGpuBoxExport InxPhyGpuFixedPublication::GatherBoxes(uint32_t world, const
                 author.bounciness = material[1];
                 result.boxes.push_back({*row, static_cast<uint32_t>(index), author});
             }
+        }
     }
     return result;
 }
@@ -966,7 +969,16 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
     for (size_t row = 1; row < layout->surfaceOffsets.size(); ++row)
         layout->surfaceOffsets[row] += layout->surfaceOffsets[row - 1];
     layout->colliderGeometry.resize(layout->surfaceOffsets.back(), {NoModelIndex, 0});
-    layout->boxes.resize(m_bodyCount);
+    // Model body rows may be permuted by the hierarchy. Preserve the geometry
+    // order within each body's box range without a separate allocation per body.
+    layout->boxOffsets.resize(size_t(m_bodyCount) + 1);
+    for (const auto &shape : scene.model.geometries)
+        if (shape.indices[1] == Box)
+            ++layout->boxOffsets[shape.indices[0] + 1];
+    for (size_t row = 1; row < layout->boxOffsets.size(); ++row)
+        layout->boxOffsets[row] += layout->boxOffsets[row - 1];
+    layout->boxes.resize(layout->boxOffsets.back());
+    auto nextBox = layout->boxOffsets;
     layout->motion.reserve(m_bodyCount);
     layout->drive.resize(m_bodyCount);
     for (uint32_t row = 0; row < m_bodyCount; ++row) {
@@ -1025,14 +1037,14 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
         const auto &center = scene.model.bodies[body].inertiaPose.position;
         const auto &rotation = shape.pose.rotation;
         const auto &size = scene.collision.shapes[row].size;
-        layout->boxes[body].push_back({row,
-                                       {{origin[0] - center[0], origin[1] - center[1], origin[2] - center[2]},
-                                        {rotation[0], rotation[1], rotation[2], rotation[3]},
-                                        {size[0], size[1], size[2]},
-                                        geometry.collider.friction,
-                                        geometry.collider.bounciness,
-                                        geometry.surface,
-                                        geometry.collider.trigger}});
+        layout->boxes[nextBox[body]++] = {row,
+                                          {{origin[0] - center[0], origin[1] - center[1], origin[2] - center[2]},
+                                           {rotation[0], rotation[1], rotation[2], rotation[3]},
+                                           {size[0], size[1], size[2]},
+                                           geometry.collider.friction,
+                                           geometry.collider.bounciness,
+                                           geometry.surface,
+                                           geometry.collider.trigger}};
     }
     std::vector<InxPhyGpuStepInitialWorld> initialWorlds;
     initialWorlds.reserve(worlds.size());
@@ -1200,8 +1212,11 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
             }
             const auto *oldRuntime = predecessors[next].runtime;
             if (predecessors[next].stealTransientScratch && oldRuntime && oldRuntime->m_step &&
-                !handoff.reusableScratchPorts)
+                !handoff.reusableScratchPorts) {
                 handoff.reusableScratchPorts = oldRuntime->m_step->ReusableScratchPorts();
+                if (worlds.size() == 1)
+                    handoff.singleWorldAvbdColors = oldRuntime->m_step->FrozenSingleWorldAvbdColors();
+            }
             if (!handoff.sharedConvexModel && scene.collision.sharedConvexData) {
                 if (previous->m_convexModelBuffer &&
                     previous->m_sharedConvexSource == scene.collision.sharedConvexData) {

@@ -144,29 +144,50 @@ class StepBuilder
         return std::exchange(m_rayIndex, std::nullopt);
     }
 
+    std::optional<uint32_t> TryBindImmutable(const std::shared_ptr<ComputeBuffer> &buffer,
+                                             const ComputeBufferDesc &required)
+    {
+        if (programsOnly || !buffer)
+            return std::nullopt;
+        const auto ticket = buffer->GetLastWriteSubmission();
+        ComputeWorkSlot candidate{required, buffer, false};
+        if (!buffer->GetHost().SharesServicesWith(host) || !candidate.Accepts(buffer->GetDesc()) ||
+            !buffer->GetBuffer().IsValid() || !ticket.IsValid() || ticket.device != host.device.GetDeviceId() ||
+            !buffer->HasInitializedRange(0, required.GetByteSize()))
+            return std::nullopt;
+        const auto index = static_cast<uint32_t>(slots.size());
+        slots.push_back(std::move(candidate));
+        return index;
+    }
+
     uint32_t BindConvexModel(const InxPhyGpuCollisionModel &collision)
     {
         const auto &words = collision.ConvexWords();
         const uint64_t expectedWords = std::max(size_t{1}, words.size()) * (sizeof(ModelWords) / sizeof(uint32_t));
-        const uint64_t expectedBytes = expectedWords * sizeof(uint32_t);
-        if (!programsOnly && sharedConvexModel && collision.sharedConvexData &&
-            sharedConvexSource == collision.sharedConvexData) {
-            const auto ticket = sharedConvexModel->GetLastWriteSubmission();
+        if (collision.sharedConvexData && sharedConvexSource == collision.sharedConvexData) {
             const ComputeBufferDesc required{expectedWords, ComputeScalarType::UInt32, 1, BufferUsageFlags::Storage};
-            const ComputeWorkSlot candidate{required, sharedConvexModel, false};
-            if (sharedConvexModel->GetHost().SharesServicesWith(host) &&
-                candidate.Accepts(sharedConvexModel->GetDesc()) && sharedConvexModel->GetBuffer().IsValid() &&
-                ticket.IsValid() && ticket.device == host.device.GetDeviceId() &&
-                sharedConvexModel->HasInitializedRange(0, expectedBytes)) {
-                const auto index = static_cast<uint32_t>(slots.size());
-                slots.push_back(candidate);
-                convexModelSlot = index;
-                return index;
+            if (const auto slot = TryBindImmutable(sharedConvexModel, required)) {
+                convexModelSlot = *slot;
+                return *slot;
             }
         }
         const auto slot = Shared("convexModel", words);
         convexModelSlot = slot;
         return slot;
+    }
+
+    uint32_t BindAvbdColor(uint32_t color, uint32_t massStride)
+    {
+        if (worlds == 1 && previousAvbdColors && color < previousAvbdColors->size()) {
+            const ComputeBufferDesc required{4, ComputeScalarType::UInt32, 1,
+                                             BufferUsageFlags::Storage | BufferUsageFlags::Uniform};
+            if (const auto slot = TryBindImmutable((*previousAvbdColors)[color], required))
+                return *slot;
+        }
+        // contact_avbd_primal indexes mass by world * stride. For world zero
+        // the stride can stay zero across changes to the packed mass layout.
+        const ModelWords options{color, worlds == 1 ? 0u : massStride, 0, 0};
+        return Seed("avbdColor" + std::to_string(color), 4, &options, 1, BufferUsageFlags::Uniform);
     }
 
     ComputeWorkRange Range(uint32_t slot) const
@@ -566,6 +587,8 @@ class StepBuilder
     std::vector<ComputeWorkDispatch> initialize;
     std::vector<InitialValue> initial;
     const InxPhyGpuStateHandoff::ScratchPorts *reusableScratchPorts = nullptr;
+    const InxPhyGpuStateHandoff::SingleWorldAvbdColors *previousAvbdColors = nullptr;
+    std::vector<uint32_t> singleWorldAvbdColorSlots;
     std::vector<std::pair<uint32_t, std::shared_ptr<ComputeBuffer>>> reusedPortInputs;
     std::vector<std::pair<std::string, uint32_t>> scratchPortSlots;
 

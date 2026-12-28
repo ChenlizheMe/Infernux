@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <limits>
 #include <stdexcept>
 
@@ -46,6 +47,12 @@ std::atomic<uint64_t> s_nextJointIdentity{1};
 uint64_t ActorHandleKey(PhysicsECSStore::ActorHandle handle)
 {
     return (static_cast<uint64_t>(handle.generation) << 32U) | handle.index;
+}
+
+size_t OwnerHash(const GameObject *owner) noexcept
+{
+    // Use the high bits of the product so aligned allocations spread over the table.
+    return (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(owner)) * 0x9e3779b97f4a7c15ULL) >> 32;
 }
 
 RuntimeWorld *PublishedWorld(const GameObject *owner) noexcept
@@ -194,35 +201,74 @@ void PhysicsECSStore::PublishHierarchyOwnership(GameObject *root)
         PublishHierarchyOwnership(child.get());
 }
 
+size_t PhysicsECSStore::ActorOwnerSlot(const GameObject *owner) const noexcept
+{
+    const size_t mask = m_actorOwners.size() - 1;
+    size_t slot = OwnerHash(owner) & mask;
+    while (m_actorOwners[slot].owner && m_actorOwners[slot].owner != owner)
+        slot = (slot + 1) & mask;
+    return slot;
+}
+
+void PhysicsECSStore::ReserveActorOwner()
+{
+    if (GetAliveActorCount() < m_actorOwners.size() / 2)
+        return;
+    std::vector<ActorOwner> previous(std::max<size_t>(16, 2 * m_actorOwners.size()));
+    m_actorOwners.swap(previous);
+    for (const auto &entry : previous)
+        if (entry.owner)
+            m_actorOwners[ActorOwnerSlot(entry.owner)] = entry;
+}
+
+void PhysicsECSStore::EraseActorOwner(GameObject *owner) noexcept
+{
+    const size_t mask = m_actorOwners.size() - 1;
+    size_t hole = ActorOwnerSlot(owner);
+    assert(m_actorOwners[hole].owner == owner);
+    // Shift only entries whose original probe sequence passed through this
+    // hole. Retiring a burst of actors leaves no tombstones in the next frame.
+    for (size_t i = (hole + 1) & mask; m_actorOwners[i].owner; i = (i + 1) & mask) {
+        const auto start = OwnerHash(m_actorOwners[i].owner);
+        if (((hole - start) & mask) < ((i - start) & mask)) {
+            m_actorOwners[hole] = m_actorOwners[i];
+            hole = i;
+        }
+    }
+    m_actorOwners[hole] = {};
+}
+
 PhysicsECSStore::ActorHandle PhysicsECSStore::AcquireActor(GameObject *owner)
 {
     if (!owner)
         throw std::invalid_argument("Physics actor requires an owner");
-    auto existing = m_actorByOwner.find(owner);
-    if (existing != m_actorByOwner.end()) {
-        if (!m_actorPool.IsAlive(existing->second))
+    if (const auto existing = FindActor(owner); existing.IsValid()) {
+        if (!m_actorPool.IsAlive(existing))
             throw std::logic_error("Physics actor owner map contains a stale handle");
-        BindActorWorld(existing->second);
-        return existing->second;
+        BindActorWorld(existing);
+        return existing;
     }
 
+    ReserveActorOwner();
     ActorHandle handle = m_actorPool.Allocate();
     auto &actor = m_actorPool.Get(handle);
     actor = PhysicsActorData{};
     actor.owner = owner;
-    m_actorByOwner.emplace(owner, handle);
+    m_actorOwners[ActorOwnerSlot(owner)] = {owner, handle};
     BindActorWorld(handle);
     return handle;
 }
 
 void PhysicsECSStore::AdoptActorOwner(GameObject *stagedOwner, GameObject *owner)
 {
-    auto actor = m_actorByOwner.extract(stagedOwner);
-    if (actor.empty())
+    const auto handle = FindActor(stagedOwner);
+    if (!handle.IsValid())
         return;
-    m_actorPool.Get(actor.mapped()).owner = owner;
-    actor.key() = owner;
-    m_actorByOwner.insert(std::move(actor));
+    EraseActorOwner(stagedOwner);
+    const auto slot = ActorOwnerSlot(owner);
+    assert(owner && !m_actorOwners[slot].owner);
+    m_actorPool.Get(handle).owner = owner;
+    m_actorOwners[slot] = {owner, handle};
 }
 
 void PhysicsECSStore::ReleaseActor(ActorHandle handle, Collider *collider)
@@ -255,15 +301,14 @@ void PhysicsECSStore::RetireActor(ActorHandle handle)
             world.RemoveBodyFromBroadphase(actor.bodyId);
         world.DestroyBody(actor.bodyId);
     }
-    m_actorByOwner.erase(actor.owner);
+    EraseActorOwner(actor.owner);
     actor = PhysicsActorData{};
     m_actorPool.Free(handle);
 }
 
 PhysicsECSStore::ActorHandle PhysicsECSStore::FindActor(const GameObject *owner) const
 {
-    const auto found = m_actorByOwner.find(const_cast<GameObject *>(owner));
-    return found == m_actorByOwner.end() ? ActorHandle{} : found->second;
+    return !owner || m_actorOwners.empty() ? ActorHandle{} : m_actorOwners[ActorOwnerSlot(owner)].handle;
 }
 
 void PhysicsECSStore::AttachRigidbody(Rigidbody *body)
@@ -730,16 +775,15 @@ void PhysicsECSStore::MarkGameObjectDirty(GameObject *owner, const Transform *ph
                 return;
         }
     }
-    const auto found = m_actorByOwner.find(owner);
-    if (found != m_actorByOwner.end()) {
+    if (const auto handle = FindActor(owner); handle.IsValid()) {
         if (!physicsSource || physicsSource->GetGameObject() != owner) {
             if (!physicsSource) {
-                GetActor(found->second).centerTransformDirty = true;
+                GetActor(handle).centerTransformDirty = true;
                 if (authoredSource && authoredSource->GetGameObject() != owner)
-                    GetActor(found->second).ancestorPoseChannels |= rotationAuthored ? 3u : 1u;
+                    GetActor(handle).ancestorPoseChannels |= rotationAuthored ? 3u : 1u;
             }
             NotifyCollisionSceneChanged();
-            MarkActorDirty(found->second);
+            MarkActorDirty(handle);
         }
         return;
     }

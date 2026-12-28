@@ -363,6 +363,19 @@ void InxVkCoreModular::ReleaseGpuPreviews()
     m_gpuMaterialPreview.reset();
 }
 
+MaterialRenderData *InxVkCoreModular::PreparedMeshMaterial::Resolve(InxVkCoreModular &core,
+                                                                    const std::shared_ptr<InxMaterial> &material)
+{
+    const auto &pipelines = core.GetMaterialPipelineManager();
+    if (!forward || generation != pipelines.GetPublicationGeneration() || !material->IsRenderPublication() ||
+        material->IsPipelineDirty() || material->IsPropertiesDirty()) {
+        forward = core.ResolveMeshMaterial(material);
+        generation = pipelines.GetPublicationGeneration();
+        hash.reset();
+    }
+    return forward;
+}
+
 MaterialRenderData *InxVkCoreModular::ResolveMeshMaterial(const std::shared_ptr<InxMaterial> &material)
 {
     if (!material)
@@ -380,7 +393,7 @@ MaterialRenderData *InxVkCoreModular::ResolveMeshMaterial(const std::shared_ptr<
     }
     if (forward && !material->IsPipelineDirty()) {
         if ((!material->GetBuffers().empty() || material->IsPropertiesDirty()) &&
-            !m_materialPipelineManager.RefreshMaterialBindings(*material))
+            !m_materialPipelineManager.RefreshMaterialBindings(*material, *forward))
             return nullptr;
         if (!forward->isValid || forward->descriptorSet == VK_NULL_HANDLE)
             return nullptr;

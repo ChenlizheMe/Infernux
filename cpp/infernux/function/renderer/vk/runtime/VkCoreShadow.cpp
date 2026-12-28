@@ -18,7 +18,6 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -30,10 +29,16 @@ using lighting::ShadowPassParameters;
 bool InxVkCoreModular::PrepareShadowCasterPipelines(const std::vector<DrawCall> &draws, int queueMin, int queueMax,
                                                     VkFormat depthFormat)
 {
+    PreparedMeshMaterials prepared;
+    return PrepareShadowCasterPipelines(draws, queueMin, queueMax, depthFormat, prepared, 1);
+}
+
+bool InxVkCoreModular::PrepareShadowCasterPipelines(const std::vector<DrawCall> &draws, int queueMin, int queueMax,
+                                                    VkFormat depthFormat, PreparedMeshMaterials &prepared, size_t visit)
+{
     if (depthFormat == VK_FORMAT_UNDEFINED)
         return true;
 
-    std::unordered_set<uintptr_t> materials;
     uintptr_t lastCheckedMaterialKey = 0;
     bool ready = true;
     for (size_t i = 0; i < draws.size(); ++i) {
@@ -47,10 +52,13 @@ bool InxVkCoreModular::PrepareShadowCasterPipelines(const std::vector<DrawCall> 
         if (!material || materialKey == lastCheckedMaterialKey)
             continue;
         lastCheckedMaterialKey = materialKey;
-        if (material->GetRenderQueue() < queueMin || material->GetRenderQueue() > queueMax ||
-            !materials.insert(materialKey).second)
+        if (material->GetRenderQueue() < queueMin || material->GetRenderQueue() > queueMax)
             continue;
-        if (auto *forward = ResolveMeshMaterial(material)) {
+        auto &entry = prepared[material];
+        if (entry.visited[rigidGeometry] == visit)
+            continue;
+        entry.visited[rigidGeometry] = visit;
+        if (auto *forward = entry.Resolve(*this, material)) {
             const auto &renderState = material->GetRenderState();
             const bool needsCoverage = renderState.alphaClipEnabled || forward->programKey.authoredClip;
             const auto program = ResolveMaterialShadowProgram(*forward, needsCoverage, rigidGeometry);

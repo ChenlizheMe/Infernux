@@ -1123,6 +1123,23 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
 
     void RecreateSwapchain();
     void ReleaseMaterialPassResolutionCache() noexcept;
+    // One view preparation owns the sources. A pipeline replacement can
+    // invalidate borrowed Forward data even before that preparation finishes.
+    struct PreparedMeshMaterial
+    {
+        // Each pass has a distinct one-based index. Its two variants are
+        // direct/visible for scene draws or skinned/rigid for shadows.
+        std::array<size_t, 2> visited{};
+        MaterialRenderData *forward = nullptr;
+        uint64_t generation = 0;
+        std::optional<size_t> hash;
+
+        MaterialRenderData *Resolve(InxVkCoreModular &core, const std::shared_ptr<InxMaterial> &material);
+    };
+    using PreparedMeshMaterials = std::unordered_map<std::shared_ptr<InxMaterial>, PreparedMeshMaterial>;
+    [[nodiscard]] bool PrepareShadowCasterPipelines(const std::vector<DrawCall> &draws, int queueMin, int queueMax,
+                                                    VkFormat depthFormat, PreparedMeshMaterials &prepared,
+                                                    size_t visit);
     void CreateUniformBuffers();
     void RecordGuiPresentation(VkCommandBuffer commandBuffer, uint32_t imageIndex);
     void ReleasePresentationGraphs();
