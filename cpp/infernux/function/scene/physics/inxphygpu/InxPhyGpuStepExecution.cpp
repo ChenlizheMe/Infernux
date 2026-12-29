@@ -40,15 +40,6 @@ void InxPhyGpuStep::PrepareSceneFixedPipelines() const
     prepare(m_controls.publishWithStatus.kernel ? m_controls.publishWithStatus : m_controls.publish);
 }
 
-void InxPhyGpuStep::PrepareInitialFixedBlock(bool hasCommands, bool reportContacts) const
-{
-    auto &cache = BlocksForWorldCount(0);
-    if (!hasCommands)
-        (void)FixedBlock(cache, reportContacts && m_reports.records ? FixedPart::ContactReports : FixedPart::Initial);
-    else if (!m_work->GetRecipe().GetDispatches().empty())
-        (void)SolverBlock(cache, SolverPart::Whole);
-}
-
 std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::Prepare(bool publish,
                                                                   std::vector<rhi::ComputeBufferUpdate> updates) const
 {

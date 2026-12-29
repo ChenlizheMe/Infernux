@@ -468,7 +468,6 @@ class InxPhyGpuStep
                                                                 std::vector<rhi::ComputeBufferUpdate> uploads) const;
 
     void PrepareSceneFixedPipelines() const;
-    void PrepareInitialFixedBlock(bool hasCommands, bool reportContacts) const;
 
     /// The ordered snapshot holds qpos, qvel, clocks and, with contact response, a uint32 status per world.
     [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
@@ -513,8 +512,7 @@ class InxPhyGpuStep
         // Only predict the first transfer. Each step still validates the real count
         // and reads any outstanding records from its own device storage.
         const bool singleSlice = m_reports.countsBytes == sizeof(uint32_t);
-        m_contactReadbackPrefix.Observe(previousRecords,
-                                        singleSlice ? m_reports.capacity : InlineContactReportCapacity);
+        m_contactReadbackPrefix.Seed(previousRecords, singleSlice ? m_reports.capacity : InlineContactReportCapacity);
     }
     [[nodiscard]] uint32_t ContactReportFilterWordsPerWorld() const noexcept
     {

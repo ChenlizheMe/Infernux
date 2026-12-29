@@ -28,6 +28,38 @@ namespace
 {
 SceneRenderExtractor::PrepareMaterial prepareMaterial;
 
+// All sources live in the extractor's material list for this synchronous
+// pass. Nested extraction gets its own set, including on exception unwinding.
+struct MeshProgramPreparation
+{
+    static thread_local MeshProgramPreparation *current;
+    MeshProgramPreparation *previous = current;
+    const InxMaterial *author = nullptr;
+    std::unordered_map<const ShaderProgramArtifact *, const InxMaterial *> validated;
+
+    MeshProgramPreparation()
+    {
+        current = this;
+    }
+    ~MeshProgramPreparation()
+    {
+        current = previous;
+    }
+
+    void Prepare(const std::shared_ptr<InxMaterial> &material)
+    {
+        author = material.get();
+        prepareMaterial(material);
+        author = nullptr;
+        // Rejected authors keep an earlier display publication separately.
+        // Only an actual successful selection can validate another material.
+        const auto &program = material->GetSelectedShaderArtifact();
+        if (program && !material->IsRenderPublication())
+            validated.try_emplace(program.get(), material.get());
+    }
+};
+thread_local MeshProgramPreparation *MeshProgramPreparation::current = nullptr;
+
 bool SameVertexBufferPublication(const rhi::ComputeBuffer *live, const rhi::ComputeBuffer *frozen)
 {
     if (!live || !frozen)
@@ -189,6 +221,26 @@ void SceneRenderExtractor::SetMaterialPreparation(PrepareMaterial prepare)
     prepareMaterial = std::move(prepare);
 }
 
+bool SceneRenderExtractor::HasPreparedMeshProgram(const InxMaterial &material)
+{
+    const auto *batch = MeshProgramPreparation::current;
+    const auto &program = material.GetSelectedShaderArtifact();
+    if (!batch || batch->author != &material || !program)
+        return false;
+    const auto it = batch->validated.find(program.get());
+    if (it == batch->validated.end())
+        return false;
+    const auto &first = *it->second;
+    // A symbolic name and an unresolved path hint can share a stage key
+    // while requiring different asset resolution.
+    const auto sameSource = [](const ShaderAssetReference &a, const ShaderAssetReference &b) {
+        return a == b && a.pathHint == b.pathHint;
+    };
+    return first.GetSelectedShaderArtifact() == program &&
+           sameSource(first.GetVertShaderReference(), material.GetVertShaderReference()) &&
+           sameSource(first.GetFragShaderReference(), material.GetFragShaderReference());
+}
+
 void SceneRenderExtractor::PrepareSceneMaterials(const Scene &scene)
 {
     if (!prepareMaterial)
@@ -333,12 +385,15 @@ size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication
         }
         manager.BeginPresentationAssetObservation(m_observedMaterialAssets);
     }
-    for (const auto &material : m_cachedUniqueMaterials) {
-        material->BindDependencyGraph(assetGraph);
-        if (sourceKind != Source::Runtime)
-            manager.ObservePresentationAsset(material->GetMaterialKey());
-        if (prepareMaterial)
-            prepareMaterial(material);
+    {
+        MeshProgramPreparation programs;
+        for (const auto &material : m_cachedUniqueMaterials) {
+            material->BindDependencyGraph(assetGraph);
+            if (sourceKind != Source::Runtime)
+                manager.ObservePresentationAsset(material->GetMaterialKey());
+            if (prepareMaterial)
+                programs.Prepare(material);
+        }
     }
     if (!canReuseMaterialList) {
         m_cachedMaterialListStructure = manager.GetMeshRendererVersion();

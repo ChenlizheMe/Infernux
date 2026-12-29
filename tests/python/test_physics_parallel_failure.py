@@ -332,6 +332,31 @@ def test_parallel_lifecycle_begin_stop_skips_fixed_callback(parallel_physics_wor
         assert bodies[0].position.x == pytest.approx(2 * dt, abs=1e-5)
 
 
+def test_repeated_gpu_layout_rebuilds_preserve_motion_and_apply_each_impulse_once(parallel_physics_worlds):
+    manager, build, clock = parallel_physics_worlds
+    identity, bodies, _ = build(PhysicsBackend.GPU, 3)
+    dt = 0.02
+    with _Infernux._RuntimeWorldScope(identity):
+        bodies[0].velocity = Vector3(1, 0, 0)
+    assert manager._step_worlds_parallel([identity], dt, False) == 1
+    first, published = clock(identity)
+    assert first == published
+    for tick, mass in enumerate((2.0, 3.0, 2.0, 4.0), start=1):
+        with _Infernux._RuntimeWorldScope(identity):
+            bodies[-1].mass = mass
+            bodies[-1].add_force(Vector3(mass, 0, 0), ForceMode.Impulse)
+        assert manager._step_worlds_parallel([identity], dt, False) == 1
+        assert clock(identity) == (first + tick, first + tick)
+        timing = _fixed_timing(manager, identity, first + tick)
+        assert timing["physics_init_count"] == 1
+        assert 0 < timing["physics_init_submit_ns"] <= timing["physics_submit_ns"]
+        assert timing["physics_init_submit_ns"] <= timing["physics_init_complete_ns"] <= timing["physics_complete_ns"]
+        with _Infernux._RuntimeWorldScope(identity):
+            assert bodies[0].position.x == pytest.approx((tick + 1) * dt, abs=1e-5)
+            assert bodies[-1].velocity.x == pytest.approx(tick, abs=1e-5)
+            assert bodies[-1].position.x == pytest.approx(6.0 + dt * tick * (tick + 1) / 2, abs=1e-5)
+
+
 def test_parallel_gpu_capacity_retry_preserves_cpu_and_gpu_peer(parallel_physics_worlds):
     manager, build, clock = parallel_physics_worlds
     dt = 0.02

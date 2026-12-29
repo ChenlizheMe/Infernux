@@ -91,6 +91,7 @@
 
 #include <core/config/InxPlatform.h>
 #include <core/threading/JobSystem.h>
+#include <core/types/ShaderProgramArtifact.h>
 #include <function/scene/SkeletonInstance.h>
 #include <function/scene/TransformECSStore.h>
 
@@ -512,6 +513,16 @@ void Infernux::CreateRenderer()
     m_renderer->SetShaderProgramArtifactResolver(
         [this](const std::shared_ptr<InxMaterial> &material, std::optional<ShaderProgramDomain> expectedDomain) {
             try {
+                // Only the shader author is shared. Runtime ownership, texture
+                // resolution and parameter defaults still belong to each material.
+                if (material && expectedDomain == ShaderProgramDomain::Mesh &&
+                    SceneRenderExtractor::HasPreparedMeshProgram(*material) &&
+                    m_renderer->HasShaderProgramArtifact(material->GetSelectedShaderArtifact()->key)) {
+                    if (material->GetGuid().empty())
+                        AssetRegistry::Instance().RegisterRuntimeMaterial(material);
+                    material->m_shaderProgramDiagnostic.reset();
+                    return;
+                }
                 const auto declaredDomain = InspectMaterialShaderDomain(material);
                 if (declaredDomain && expectedDomain && *declaredDomain != *expectedDomain)
                     throw ShaderProgramDomainMismatch(*expectedDomain, *declaredDomain);

@@ -54,23 +54,34 @@ def main():
             sun = scene.create_game_object('Domain Sun')
             sun.transform.euler_angles = Vector3(35, 25, 0)
             sun.add_component('Light').shadows = LightShadows.Hard
-            owner = scene.create_game_object('Domain Quad')
-            renderer = owner.add_component('MeshRenderer')
-            renderer.set_inline_mesh_data(
-                np.array([[-.5, -.5, 0], [.5, -.5, 0], [.5, .5, 0], [-.5, .5, 0]], dtype=np.float32),
-                np.array([[0, 0, -1]] * 4, dtype=np.float32),
-                np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=np.float32),
-                np.array([0, 2, 1, 0, 3, 2], dtype=np.uint32), 'Domain Quad')
+
+            def add_quad(name, x, surface):
+                owner = scene.create_game_object(name)
+                owner.transform.position = Vector3(x, 0, 0)
+                renderer = owner.add_component('MeshRenderer')
+                renderer.set_inline_mesh_data(
+                    np.array([[-.5, -.5, 0], [.5, -.5, 0], [.5, .5, 0], [-.5, .5, 0]], dtype=np.float32),
+                    np.array([[0, 0, -1]] * 4, dtype=np.float32),
+                    np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=np.float32),
+                    np.array([0, 2, 1, 0, 3, 2], dtype=np.uint32), name)
+                renderer.set_material(0, surface)
+                return owner
+
+            # This material shares the recovered shader, never its parameters
+            # or rejection state. Change only its color after both are warm.
+            control = InxMaterial.create_default_unlit()
+            control.set_color('base_color', 0., 1., 0., 1.)
+            companion = add_quad('Shared Shader Control', 1.5, control)
             material = InxMaterial.create_default_unlit()
             material.set_color('base_color', 1., .1, .05, 1.)
             material.vert_shader_name, material.frag_shader_name = wrong_pair
-            renderer.set_material(0, material)
+            owner = add_quad('Domain Quad', 0., material)
             native.set_game_camera_enabled(True)
-            phases = ('cold_rejection', 'mesh_recovery', 'rejected_edit', 'restored_mesh')
+            phases = ('cold_rejection', 'mesh_recovery', 'rejected_edit', 'restored_mesh', 'control_edit')
             phase = frames = changed = 0
             ticket = baseline = None
 
-            game_frames = GameFrames(native, timeout=110.0)
+            game_frames = GameFrames(native, timeout=110.0, meshes=[owner, companion])
 
             def after_draw():
                 nonlocal phase, frames, changed, ticket, baseline, completed
@@ -95,6 +106,12 @@ def main():
                         assert not unexpected, unexpected[:5]
                         label = phases[phase]
                         coverage = (pixels[..., 0] > .8) & (pixels[..., 1] < .2) & (pixels[..., 2] < .2)
+                        green = (pixels[..., 0] < .2) & (pixels[..., 1] > .8) & (pixels[..., 2] < .2)
+                        blue = (pixels[..., 0] < .2) & (pixels[..., 1] < .2) & (pixels[..., 2] > .8)
+                        if label == 'control_edit':
+                            assert blue.sum() > 100 and not green.any(), (blue.sum(), green.sum())
+                        else:
+                            assert green.sum() > 100, int(green.sum())
                         if label == 'cold_rejection':
                             # The editor's existing Error material marks a cold
                             # invalid selection; it must never draw the rejected ABI.
@@ -104,9 +121,12 @@ def main():
                             assert coverage.sum() > 100, int(coverage.sum())
                             if baseline is None:
                                 baseline = pixels
+                            elif label == 'control_edit':
+                                np.testing.assert_array_equal(pixels[coverage], baseline[coverage])
                             else:
                                 np.testing.assert_array_equal(pixels, baseline)
                         proof['phases'].append({'phase': label, 'red_pixels': int(coverage.sum()),
+                                                'green_pixels': int(green.sum()), 'blue_pixels': int(blue.sum()),
                                                 'domain_diagnostic_count': len(diagnostics)})
                         print('PASS ' + args.domain + ' ' + json.dumps(proof['phases'][-1]), flush=True)
                         if phase == len(phases) - 1:
@@ -116,8 +136,11 @@ def main():
                             native.exit()
                             return
                         phase += 1
-                        pair = wrong_pair if phases[phase] == 'rejected_edit' else ('infernux/standard', 'infernux/unlit')
-                        material.vert_shader_name, material.frag_shader_name = pair
+                        if phases[phase] == 'control_edit':
+                            control.set_color('base_color', 0., 0., 1., 1.)
+                        else:
+                            pair = wrong_pair if phases[phase] == 'rejected_edit' else ('infernux/standard', 'infernux/unlit')
+                            material.vert_shader_name, material.frag_shader_name = pair
                         changed = frames
                         game_frames.mark_changed()
                         ticket = None

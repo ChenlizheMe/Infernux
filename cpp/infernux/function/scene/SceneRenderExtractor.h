@@ -34,6 +34,9 @@ class SceneRenderExtractor final
 
     using PrepareMaterial = std::function<void(const std::shared_ptr<InxMaterial> &)>;
     static void SetMaterialPreparation(PrepareMaterial prepare);
+    /// Only valid inside preparation of the current source list. Every new
+    /// extraction revalidates the first material for each selected program.
+    [[nodiscard]] static bool HasPreparedMeshProgram(const InxMaterial &material);
     static void PrepareSceneMaterials(const Scene &scene);
     void SetAspectRatio(float aspect);
 

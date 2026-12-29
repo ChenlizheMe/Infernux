@@ -1150,10 +1150,11 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed(bool collectPausedGroup)
                     return output;
                 };
             batch->runtime = runtime;
-            // External stages may split collision detection from dynamics. Only a
-            // plain, newly admitted step has a known block before BeginFixed.
-            if (batch->initialize && participants.empty() && deviceImpulses.empty() && !recordConstraints)
-                runtime->PlanInitialFixed(!commands.empty(), captureContacts && fixedTicks == 1);
+            // Ordinary Fixed consumes the initialized state on the device. Only external
+            // stages and capacity handoffs need the separate initialization boundary.
+            if (batch->initialize && participants.empty() && deviceImpulses.empty() && !recordConstraints &&
+                !runtime->HasCapacityHandoff())
+                batch->initialize = false;
             batch->begin = [runtime = runtime.get(), captureContacts, recordConstraints, fixedTicks,
                             fixedMembers = std::move(fixedMembers), commands = std::move(commands),
                             edits = std::move(edits), deviceImpulses = std::move(deviceImpulses),

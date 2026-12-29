@@ -52,7 +52,17 @@ class ContactReportReadbackPrefix
   public:
     [[nodiscard]] uint64_t ByteSize(uint64_t availableBytes, uint64_t recordBytes) const noexcept
     {
-        return std::min<uint64_t>(m_records, availableBytes / recordBytes) * recordBytes;
+        return std::min<uint64_t>(std::max(m_records, m_firstTransfer), availableBytes / recordBytes) * recordBytes;
+    }
+
+    void Seed(uint64_t previousRecords, uint32_t capacity) noexcept
+    {
+        Observe(previousRecords, capacity);
+        // A rebuilt layout can add contacts before its first observation. When
+        // near a prefix boundary, allow up to one extra minimum block for that
+        // transfer only. Real counts still drive growth and any tail read.
+        const uint64_t count = std::min<uint64_t>(previousRecords, capacity);
+        m_firstTransfer = static_cast<uint32_t>(std::min<uint64_t>(capacity, count + std::min<uint64_t>(count, 64)));
     }
 
     [[nodiscard]] static bool Fits(uint32_t count, uint64_t readbackBytes, uint64_t recordBytes) noexcept
@@ -62,6 +72,7 @@ class ContactReportReadbackPrefix
 
     void Observe(uint64_t observed, uint32_t capacity) noexcept
     {
+        m_firstTransfer = 0;
         const auto count = static_cast<uint32_t>(std::min<uint64_t>(observed, capacity));
         if (m_records < count) {
             while (m_records < count)
@@ -99,6 +110,7 @@ class ContactReportReadbackPrefix
 
   private:
     uint32_t m_records = 64;
+    uint32_t m_firstTransfer = 0;
     uint32_t m_quietStreak = 0;
     uint32_t m_windowPeak = 0;
 };

@@ -2624,7 +2624,7 @@ FrameWorkFacts InxPhyGpuSceneRuntime::Describe() const
 {
     FrameWorkFacts facts;
     facts.pending = m_operation || m_packet || m_receipt;
-    facts.observe = m_receipt.has_value();
+    facts.observe = m_receipt.has_value() || m_initializing.has_value();
     if (m_receipt) {
         facts.gpuBusy = !m_receipt->ready;
         facts.host = {m_generation, 0, m_receipt->ready, false};
@@ -2830,18 +2830,27 @@ bool InxPhyGpuSceneRuntime::Submit()
             m_activeReportFilters[worldRow] = std::move(filterWords);
         m_operation->reportFilterUpdates.clear();
     }
-    m_receipt.emplace(std::move(receipt));
+    if (kind == Packet::Initialize && m_operation && m_operation->integrate) {
+        // Acceptance published the buffer write tickets. Fixed records its reads
+        // against those tickets, so the CPU can prepare and enqueue it now. The
+        // queue owns the submitted storage; retain the receipt until observed.
+        m_initializing.emplace(std::move(receipt));
+        m_packet.reset();
+    } else {
+        m_receipt.emplace(std::move(receipt));
+    }
     ++m_generation;
-    // The device is publishing initial poses. Capture only the reusable
-    // dispatch descriptions here. BeginFixed still owns all input and state
-    // changes, and block refresh checks the actual buffers before submission.
-    if (kind == Packet::Initialize && m_initialFixed)
-        m_step->PrepareInitialFixedBlock(m_initialFixed->hasCommands, m_initialFixed->reportContacts);
     return true;
 }
 
 void InxPhyGpuSceneRuntime::Observe()
 {
+    if (m_initializing) {
+        if (!m_initializing->completion.IsComplete())
+            return;
+        AccountReceipt(*m_initializing, SteadyClockNs());
+        m_initializing.reset();
+    }
     if (m_receipt && !m_receipt->ready && m_receipt->completion.IsComplete()) {
         INX_CCD_DIAG("packet_complete kind=%u serial=%llu", unsigned(m_receipt->kind),
                      (unsigned long long)m_receipt->completion.GetSubmission().serial);
@@ -2851,6 +2860,31 @@ void InxPhyGpuSceneRuntime::Observe()
     }
 }
 
+void InxPhyGpuSceneRuntime::AccountReceipt(const Receipt &receipt, uint64_t finishWallNs)
+{
+    if (receipt.fixedTicks) {
+        m_lastFixedCompleteNs = finishWallNs;
+        m_fixedWallNanoseconds =
+            (std::max)(uint64_t{1}, (m_lastFixedCompleteNs - m_lastFixedSubmitNs) / receipt.fixedTicks);
+        m_lastFixedDeviceNs = 0;
+    }
+    const auto measured = receipt.completion.GetDeviceElapsedNanoseconds();
+    if (receipt.kind == Packet::Initialize)
+        m_initializationTiming = {receipt.submitWallNs, finishWallNs, static_cast<uint64_t>(measured.value_or(0)), 1,
+                                  measured.has_value()};
+    if (measured) {
+        const auto nanos = static_cast<uint64_t>(*measured);
+        m_work.ObserveResource(FrameWorkResource::Gpu, nanos, receipt.opportunity, receipt.gpuGrant);
+        if (receipt.fixedTicks) {
+            m_fixedGpuNanoseconds = std::max(uint64_t{1}, nanos / receipt.fixedTicks);
+            m_lastFixedDeviceNs = nanos;
+        }
+    }
+    if (receipt.transferBytes != 0)
+        m_work.ObserveResource(FrameWorkResource::Transfer, receipt.transferBytes, receipt.opportunity,
+                               receipt.transferGrant);
+}
+
 void InxPhyGpuSceneRuntime::Finish()
 {
     const auto kind = m_receipt->kind;
@@ -2858,27 +2892,7 @@ void InxPhyGpuSceneRuntime::Finish()
     const uint64_t packetWallNs =
         finishWallNs >= m_receipt->submitWallNs ? (finishWallNs - m_receipt->submitWallNs) : 0;
     const uint64_t receiptTransferBytes = m_receipt->transferBytes;
-    if (m_receipt->fixedTicks) {
-        m_lastFixedCompleteNs = finishWallNs;
-        m_fixedWallNanoseconds =
-            (std::max)(uint64_t{1}, (m_lastFixedCompleteNs - m_lastFixedSubmitNs) / m_receipt->fixedTicks);
-        m_lastFixedDeviceNs = 0;
-    }
-    const auto measured = m_receipt->completion.GetDeviceElapsedNanoseconds();
-    if (kind == Packet::Initialize)
-        m_initializationTiming = {m_receipt->submitWallNs, finishWallNs, static_cast<uint64_t>(measured.value_or(0)), 1,
-                                  measured.has_value()};
-    if (measured) {
-        const auto nanos = static_cast<uint64_t>(*measured);
-        m_work.ObserveResource(FrameWorkResource::Gpu, nanos, m_receipt->opportunity, m_receipt->gpuGrant);
-        if (m_receipt->fixedTicks) {
-            m_fixedGpuNanoseconds = std::max(uint64_t{1}, nanos / m_receipt->fixedTicks);
-            m_lastFixedDeviceNs = nanos;
-        }
-    }
-    if (m_receipt->transferBytes != 0)
-        m_work.ObserveResource(FrameWorkResource::Transfer, m_receipt->transferBytes, m_receipt->opportunity,
-                               m_receipt->transferGrant);
+    AccountReceipt(*m_receipt, finishWallNs);
     m_receipt.reset();
     if (kind == Packet::Preserve) {
         RecordReadbackStats(InxPhyGpuReadbackPurpose::StagingPreserve, 1, 1, receiptTransferBytes, receiptTransferBytes,
@@ -3578,6 +3592,11 @@ FrameWorkWaitResult InxPhyGpuSceneRuntime::WaitForProgress(uint64_t nanoseconds)
     if (m_packet && m_packet->RequiresPreparation())
         if (const auto moved = m_packet->WaitForPreparation(nanoseconds))
             return *moved ? FrameWorkWaitResult::Progress : FrameWorkWaitResult::Waiting;
+    // Staging can be full even when the queue still has free submission slots.
+    if (m_initializing)
+        return m_host.Queue().WaitFor(m_initializing->completion.GetSubmission(), nanoseconds)
+                   ? FrameWorkWaitResult::Progress
+                   : FrameWorkWaitResult::Waiting;
     const auto ticket = m_host.Queue().GetCapacityPredecessor();
     if (ticket.IsValid())
         return m_host.Queue().WaitFor(ticket, nanoseconds) ? FrameWorkWaitResult::Progress
@@ -3609,12 +3628,17 @@ void InxPhyGpuSceneRuntime::Retire() noexcept
         m_preservation->Cancel();
         m_preservation.reset();
     }
+    // Fixed may have been cancelled before it acquired a submission slot.
+    if (m_initializing && !m_receipt) {
+        m_receipt.emplace(std::move(*m_initializing));
+        m_initializing.reset();
+    }
     ++m_generation;
 }
 
 bool InxPhyGpuSceneRuntime::CanRetire() const noexcept
 {
-    return !m_packet && !m_preservation && !m_receipt;
+    return !m_packet && !m_preservation && !m_receipt && !m_initializing;
 }
 
 InxPhyGpuSceneRuntime::WorldStateSnapshot InxPhyGpuSceneRuntime::CaptureWorldSnapshot(uint64_t worldId)
