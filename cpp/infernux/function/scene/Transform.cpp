@@ -180,25 +180,30 @@ void Transform::ResolveCpuPhysicsPose(PhysicsWorld &world, bool release)
         return; // CPU Fixed publishes Transform before this pose can be consumed.
 
     auto &physics = ownerWorld ? *ownerWorld->stores.physics : PhysicsECSStore::Instance();
-    auto actorHandle = physics.FindActor(object);
-    while (object && !physics.IsValid(actorHandle)) {
-        object = object->GetParent();
+    PhysicsECSStore::ActorHandle actorHandle;
+    while (object) {
         actorHandle = physics.FindActor(object);
+        if (physics.IsValid(actorHandle))
+            break;
+        object = object->GetParent();
     }
-    if (!object || !physics.IsValid(actorHandle))
+    if (!object)
         return;
-    const WorldExecutionScope ownerScope(physics.GetActor(actorHandle).runtimeWorld);
-    auto *body = physics.GetActor(actorHandle).rigidbody;
-    if (!body || object->IsDestroying() || physics.GetActor(actorHandle).bodyId == UINT32_MAX ||
-        (!release && (!body->IsEnabled() || physics.GetActor(actorHandle).sceneSuspended)))
+    // Static colliders have no simulation pose to resolve. Inspect the owner
+    // record before entering its World or touching thread-local input state.
+    const auto &actor = physics.GetActor(actorHandle);
+    auto *body = actor.rigidbody;
+    if (!body || object->IsDestroying() || actor.bodyId == UINT32_MAX ||
+        (!release && (!body->IsEnabled() || actor.sceneSuspended)))
         return;
+    const WorldExecutionScope ownerScope(actor.runtimeWorld);
     // Ordinary and editor-only transforms have no simulated pose. Resolve that
     // dependency before consulting lifecycle state: the editor camera itself is
     // initialized while SceneManager's singleton is still being constructed.
     if (!SceneManager::Instance().IsPlaying())
         return;
     const auto bodyHandle = body->GetECSHandle();
-    const auto bodyId = physics.GetActor(actorHandle).bodyId;
+    const auto bodyId = actor.bodyId;
     auto *target = object->GetTransform();
     const auto *entry = world.FindBodyRegistration(bodyId);
     const bool nativeCpu = entry && entry->backend == PhysicsWorld::Backend::Cpu;

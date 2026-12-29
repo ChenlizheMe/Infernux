@@ -294,7 +294,7 @@ class RuntimeWorld final
         // MeshRenderer component registry — populated by MeshRenderer OnEnable/OnDisable.
         // Avoids per-frame GetAllObjects() + dynamic_cast in CollectRenderables.
         std::vector<MeshRenderer *> activeMeshRenderers;
-        std::unordered_set<MeshRenderer *> activeMeshRendererSet; // O(1) duplicate check
+        std::unordered_map<MeshRenderer *, size_t> activeMeshRendererSlots;
         std::unordered_map<MeshRenderer *, SkinnedMeshRenderer *> pendingSkinPoseHistoryCommits;
         std::unordered_map<Transform *, SkeletonInstance *> skeletonBoneOwners;
         std::vector<SkeletonInstance *> pendingSkeletonPoses;

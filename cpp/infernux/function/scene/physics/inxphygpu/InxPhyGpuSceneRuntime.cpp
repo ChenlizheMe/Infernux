@@ -1145,6 +1145,7 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
         }
     }
     uint64_t priorReportCount = 0;
+    uint64_t addedBodies = 0;
     if (!predecessors.empty()) {
         InxPhyGpuSceneKinematicTargets retainedKinematic;
         std::unordered_map<const InxPhyGpuFixedPublication *, size_t> sources;
@@ -1188,6 +1189,9 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
                 addresses[first][0] = static_cast<uint32_t>(header + old->second);
             }
             const auto &oldWorld = previous->m_layout->worlds[old->second];
+            const auto newCount = layout->worlds[next].bodies.size();
+            if (newCount > oldWorld.bodies.size())
+                addedBodies += newCount - oldWorld.bodies.size();
             auto &anchorCopies = handoffSource.worldAnchorCopies;
             for (const auto &[id, joint] : layout->worlds[next].joints) {
                 const auto retained = oldWorld.joints.find(id);
@@ -1388,8 +1392,8 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
     if (!prepared.step)
         throw std::runtime_error("Could not allocate the inxphygpu scene world layout");
     m_step = std::move(prepared.step);
-    if (priorReportCount && m_step->HasContactReports())
-        m_step->SeedContactReadback(priorReportCount);
+    if ((priorReportCount || addedBodies) && m_step->HasContactReports())
+        m_step->SeedContactReadback(priorReportCount, addedBodies);
     if (m_step->JointState()) {
         InxPhyGpuFixedPublication initialReactions;
         initialReactions.m_layout = m_layout;
@@ -1709,7 +1713,9 @@ void InxPhyGpuSceneRuntime::BeginFixed(const std::vector<FixedMember> &members,
             const uint32_t basePairBits =
                 ((policy.events || policy.impulses) ? 1u : 0u) | ((policy.events && policy.triggers) ? 2u : 0u);
             std::vector<uint32_t> words(filterWords, basePairBits * 0x55555555u);
-            words[0] = (!policy.events && !policy.impulses) ? ContactReportFilterWitnessOnly : 0u;
+            words[0] = policy.impulses
+                           ? 0u
+                           : (policy.events ? ContactReportFilterEventWitness : ContactReportFilterWitnessOnly);
             if (basePairBits != 3u && policy.HasReceivers()) {
                 const auto &worldRowLayout = worlds[row];
                 for (const auto &entry : policy.surfaces) {

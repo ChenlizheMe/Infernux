@@ -73,9 +73,46 @@ inline void TestTransformScalePublication(infernux::Scene &scene)
     std::cout << "SCALE_PUBLICATION root/nested local/world/batch=passed combined=passed subsequent_frame=passed\n";
 }
 
+inline void TestSiblingDepthPropagation(infernux::Scene &scene)
+{
+    using namespace infernux;
+    auto &store = TransformECSStore::Instance();
+    auto *root = scene.CreateGameObject("SiblingRoot");
+    auto *parent = scene.CreateGameObject("SiblingParent");
+    std::array<GameObject *, 6> children{};
+    for (auto &child : children) {
+        child = scene.CreateGameObject("Sibling");
+        child->SetParent(parent, false);
+    }
+    // Reparent the head, a middle child, the tail and finally the only child.
+    // Moving the parent walks the ECS sibling chain and must reach every survivor.
+    const auto check = [&] {
+        parent->SetParent(root, false);
+        for (auto *child : children) {
+            const auto expected = child->GetTransform()->GetParent() ? 2 : 0;
+            if (store.GetHierarchyDepth(child->GetTransform()->GetECSHandle()) != expected)
+                throw std::runtime_error("wrong subtree depth after editing siblings");
+        }
+        parent->SetParent(nullptr, false);
+    };
+    for (int index : {0, 3, 5, 1, 4, 2}) {
+        children[index]->SetParent(nullptr, false);
+        check();
+    }
+    for (auto *child : children) {
+        child->SetParent(parent, false);
+        check();
+    }
+    scene.DestroyGameObject(children[5]);
+    children[5] = scene.CreateGameObject("ReplacementSibling");
+    children[5]->SetParent(parent, false);
+    check();
+}
+
 inline void TestTransformHierarchyPublication(infernux::Scene &scene)
 {
     using namespace infernux;
+    TestSiblingDepthPropagation(scene);
     TestTransformScalePublication(scene);
     auto &store = TransformECSStore::Instance();
     std::array<GameObject *, 3> objects{};

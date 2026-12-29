@@ -87,6 +87,16 @@ int main()
     assert(burst.AcceptSingleSlice(603, capacity, 572 * recordBytes, recordBytes) == 572);
     assert(burst.ByteSize(sliceBytes, recordBytes) == 1024 * recordBytes);
 
+    ContactReportReadbackPrefix growth;
+    growth.Seed(0, capacity, 48);
+    assert(growth.ByteSize(sliceBytes, recordBytes) == 192 * recordBytes);
+    growth.Observe(8, capacity);
+    assert(growth.ByteSize(sliceBytes, recordBytes) == 64 * recordBytes);
+    growth.Seed(50, capacity, UINT64_MAX);
+    assert(growth.ByteSize(sliceBytes, recordBytes) == 306 * recordBytes);
+    assert(growth.AcceptSingleSlice(333, capacity, 306 * recordBytes, recordBytes) == 306);
+    assert(growth.ByteSize(sliceBytes, recordBytes) == 512 * recordBytes);
+
     ContactReportReadbackPrefix large;
     assert(large.AcceptSingleSlice(UINT32_MAX, UINT32_MAX, 64 * recordBytes, recordBytes) == 64);
     const auto maxBytes = uint64_t{UINT32_MAX} * recordBytes;

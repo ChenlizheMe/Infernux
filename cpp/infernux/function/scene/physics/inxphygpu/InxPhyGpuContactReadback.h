@@ -55,14 +55,15 @@ class ContactReportReadbackPrefix
         return std::min<uint64_t>(std::max(m_records, m_firstTransfer), availableBytes / recordBytes) * recordBytes;
     }
 
-    void Seed(uint64_t previousRecords, uint32_t capacity) noexcept
+    void Seed(uint64_t previousRecords, uint32_t capacity, uint64_t addedBodies = 0) noexcept
     {
         Observe(previousRecords, capacity);
-        // A rebuilt layout can add contacts before its first observation. When
-        // near a prefix boundary, allow up to one extra minimum block for that
-        // transfer only. Real counts still drive growth and any tail read.
+        // Reserve one four-point manifold per new body for the first transfer
+        // only. Cap the speculative copy at 24 KiB even for large layout changes.
+        // Actual counts still drive persistent growth and any tail read.
         const uint64_t count = std::min<uint64_t>(previousRecords, capacity);
-        m_firstTransfer = static_cast<uint32_t>(std::min<uint64_t>(capacity, count + std::min<uint64_t>(count, 64)));
+        const auto reserve = std::max(std::min<uint64_t>(count, 64), 4 * std::min<uint64_t>(addedBodies, 64));
+        m_firstTransfer = static_cast<uint32_t>(std::min<uint64_t>(capacity, count + reserve));
     }
 
     [[nodiscard]] static bool Fits(uint32_t count, uint64_t readbackBytes, uint64_t recordBytes) noexcept

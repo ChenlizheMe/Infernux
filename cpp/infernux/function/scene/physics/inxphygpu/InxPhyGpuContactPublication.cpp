@@ -44,7 +44,7 @@ DecodeInxPhyGpuContactFrameFast(const std::vector<InxPhyGpuContactReport> &repor
         uint32_t identity1;
         uint32_t identity0;
         uint32_t index;
-        uint32_t pad;
+        uint32_t sweepOrder;
     };
     std::vector<SortEntry> order;
     order.reserve(reports.size());
@@ -73,7 +73,7 @@ DecodeInxPhyGpuContactFrameFast(const std::vector<InxPhyGpuContactReport> &repor
         }
         order.push_back({(uint64_t{gA} << 32u) | uint64_t{gB},
                          (uint64_t{rec.endpoints[2]} << 32u) | uint64_t{rec.endpoints[3]}, rec.identity[1],
-                         rec.identity[0], i, 0u});
+                         rec.identity[0], i, rec.identity[3] >> 1u});
     }
     if (order.empty())
         return result;
@@ -87,7 +87,11 @@ DecodeInxPhyGpuContactFrameFast(const std::vector<InxPhyGpuContactReport> &repor
             return lhs.subshapeKey < rhs.subshapeKey;
         if (lhs.identity1 != rhs.identity1)
             return lhs.identity1 < rhs.identity1;
-        return lhs.identity0 < rhs.identity0;
+        if (lhs.identity0 != rhs.identity0)
+            return lhs.identity0 < rhs.identity0;
+        // Identical features must not depend on the number of other contacts
+        // sorted, or on the order in which GPU lanes reserve report slots.
+        return lhs.sweepOrder < rhs.sweepOrder;
     });
 
     result.manifolds.reserve(order.size());

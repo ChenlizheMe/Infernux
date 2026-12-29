@@ -46,6 +46,8 @@ class PhysicsTargetReference
         return m_componentGeneration == other.m_componentGeneration && m_componentId == other.m_componentId &&
                !m_registry.owner_before(other.m_registry) && !other.m_registry.owner_before(m_registry);
     }
+    // The caller already obtained a live component from the current registry or ECS store.
+    [[nodiscard]] bool MatchesLiveComponent(const Component &live) const noexcept;
     [[nodiscard]] Collider *GetCollider() const;
     [[nodiscard]] GameObject *GetGameObject() const;
 

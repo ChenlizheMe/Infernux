@@ -1723,6 +1723,7 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
         rhi::SubmissionTicket vertexUpload{};
         rhi::SubmissionTicket indexUpload{};
         uint32_t visibilityBatch = UINT32_MAX;
+        uint32_t sortOrdinal = 0;
         size_t visibilityFirst = 0;
 
         const RendererParameterBlock *ParameterIdentity() const noexcept
@@ -1731,6 +1732,21 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
         }
     };
     std::vector<SortableDrawCall> m_eligibleScratch;
+    // Only order survives a recording. The current DrawCall owners, buffer
+    // leases, pose rows and upload tickets always come from this frame.
+    struct OpaqueOrderEntry
+    {
+        size_t materialHash;
+        VkBuffer vertex;
+        VkBuffer index;
+        int renderQueue;
+        MeshIndexFormat format;
+        bool alphaClip;
+        uint32_t ordinal;
+    };
+    std::vector<OpaqueOrderEntry> m_opaqueOrder;
+    std::vector<SortableDrawCall> m_opaqueOrderScratch;
+    void SortOpaqueDraws(bool reuseOrder);
     std::vector<const RenderInstanceHistory::Pose *> m_previousMotionScratch;
     uint32_t PrepareMeshInstanceStream(const std::vector<SortableDrawCall> &eligibleDraws, bool needsInstanceAuxiliary,
                                        RenderInstanceHistory *motionHistory, uint64_t staticFilteredSequenceKey,

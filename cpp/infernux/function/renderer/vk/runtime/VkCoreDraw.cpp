@@ -860,6 +860,7 @@ void InxVkCoreModular::ReleaseActiveDrawLists() noexcept
     m_drawListActivation = 0;
 
     m_eligibleScratch.clear();
+    m_opaqueOrder.clear();
     m_shadowDrawScratch.clear();
     m_shadowBindlessIndicesScratch.clear();
     m_shadowCullGroups.Clear();
@@ -939,6 +940,65 @@ bool InxVkCoreModular::PrepareMeshPassPipeline(const InxMaterial &material, Mate
     if (!materialHash)
         materialHash = material.GetPipelineHash();
     return m_materialPipelineManager.PrepareScenePassPipeline(material, *materialHash, program, pass);
+}
+
+void InxVkCoreModular::SortOpaqueDraws(bool reuseOrder)
+{
+    const auto less = [](const SortableDrawCall &a, const SortableDrawCall &b) {
+        const bool clipA = a.material && a.material->GetRenderState().alphaClipEnabled;
+        const bool clipB = b.material && b.material->GetRenderState().alphaClipEnabled;
+        if (clipA != clipB)
+            return !clipA;
+        const int qA = a.material ? a.material->GetRenderState().renderQueue : 0;
+        const int qB = b.material ? b.material->GetRenderState().renderQueue : 0;
+        if (qA != qB)
+            return qA < qB;
+        if (a.materialHash != b.materialHash)
+            return a.materialHash < b.materialHash;
+        if (a.vertexBuf != b.vertexBuf)
+            return a.vertexBuf < b.vertexBuf;
+        if (a.indexBuf != b.indexBuf)
+            return a.indexBuf < b.indexBuf;
+        return static_cast<uint32_t>(a.indexFormat) < static_cast<uint32_t>(b.indexFormat);
+    };
+    auto &draws = m_eligibleScratch;
+    if (std::is_sorted(draws.begin(), draws.end(), less))
+        return;
+
+    // Visibility groups by material address and geometry, while opaque
+    // passes sort by material hash. Keep the exact permutation of an
+    // unchanged comparator input, including the order of equivalent keys.
+    if (!reuseOrder || draws.size() < 256 || draws.size() > UINT32_MAX) {
+        std::sort(draws.begin(), draws.end(), less);
+        return;
+    }
+    const auto matches = [](const OpaqueOrderEntry &key, const SortableDrawCall &draw) {
+        return key.materialHash == draw.materialHash && key.vertex == draw.vertexBuf && key.index == draw.indexBuf &&
+               key.format == draw.indexFormat &&
+               key.renderQueue == (draw.material ? draw.material->GetRenderState().renderQueue : 0) &&
+               key.alphaClip == (draw.material && draw.material->GetRenderState().alphaClipEnabled);
+    };
+    if (m_opaqueOrder.size() == draws.size() &&
+        std::equal(m_opaqueOrder.begin(), m_opaqueOrder.end(), draws.begin(), matches)) {
+        m_opaqueOrderScratch.reserve(draws.size());
+        for (const auto &key : m_opaqueOrder)
+            m_opaqueOrderScratch.push_back(draws[key.ordinal]);
+        draws.swap(m_opaqueOrderScratch);
+        m_opaqueOrderScratch.clear();
+        return;
+    }
+
+    m_opaqueOrder.clear();
+    m_opaqueOrder.reserve(draws.size());
+    for (auto &draw : draws) {
+        draw.sortOrdinal = static_cast<uint32_t>(m_opaqueOrder.size());
+        m_opaqueOrder.push_back({draw.materialHash, draw.vertexBuf, draw.indexBuf,
+                                 draw.material ? draw.material->GetRenderState().renderQueue : 0, draw.indexFormat,
+                                 draw.material && draw.material->GetRenderState().alphaClipEnabled, 0});
+    }
+    std::sort(draws.begin(), draws.end(), less);
+    for (size_t i = 0; i < draws.size(); ++i)
+        m_opaqueOrder[i].ordinal = draws[i].sortOrdinal;
 }
 
 void InxVkCoreModular::DrawSceneFiltered(
@@ -1342,56 +1402,11 @@ void InxVkCoreModular::DrawSceneFiltered(
     // instance batch. The sorted matrix stream determines blend order.
     const bool skipUniformBatchSort = uniformBatch && sortMode != "back_to_front";
     if (m_eligibleScratch.size() > 1 && !skipUniformBatchSort && !preserveOrder) {
-        // In left-handed view space: near objects have small positive Z, far
-        // objects have larger positive Z.
-        if (sortMode == "front_to_back") {
-            // Group by material + vertex/index buffer pair only (no depth).
-            // This order is stable across frames for static material assignments,
-            // so is_sorted() returns true and std::sort is skipped entirely.
-            auto cmp = [](const SortableDrawCall &a, const SortableDrawCall &b) {
-                const bool clipA = a.material && a.material->GetRenderState().alphaClipEnabled;
-                const bool clipB = b.material && b.material->GetRenderState().alphaClipEnabled;
-                if (clipA != clipB)
-                    return !clipA;
-                const int qA = a.material ? a.material->GetRenderState().renderQueue : 0;
-                const int qB = b.material ? b.material->GetRenderState().renderQueue : 0;
-                if (qA != qB)
-                    return qA < qB;
-                if (a.materialHash != b.materialHash)
-                    return a.materialHash < b.materialHash;
-                if (a.vertexBuf != b.vertexBuf)
-                    return a.vertexBuf < b.vertexBuf;
-                if (a.indexBuf != b.indexBuf)
-                    return a.indexBuf < b.indexBuf;
-                return static_cast<uint32_t>(a.indexFormat) < static_cast<uint32_t>(b.indexFormat);
-            };
-            if (!std::is_sorted(m_eligibleScratch.begin(), m_eligibleScratch.end(), cmp)) {
-                std::sort(m_eligibleScratch.begin(), m_eligibleScratch.end(), cmp);
-            }
-        } else if (sortMode == "back_to_front") {
+        if (sortMode == "back_to_front") {
             SortSceneDrawsBackToFront(m_eligibleScratch, &SortableDrawCall::sortKey,
                                       [](const auto &entry) -> const DrawCall & { return *entry.dc; });
         } else {
-            auto cmp = [](const SortableDrawCall &a, const SortableDrawCall &b) {
-                const bool clipA = a.material && a.material->GetRenderState().alphaClipEnabled;
-                const bool clipB = b.material && b.material->GetRenderState().alphaClipEnabled;
-                if (clipA != clipB)
-                    return !clipA;
-                const int qA = a.material ? a.material->GetRenderState().renderQueue : 0;
-                const int qB = b.material ? b.material->GetRenderState().renderQueue : 0;
-                if (qA != qB)
-                    return qA < qB;
-                if (a.materialHash != b.materialHash)
-                    return a.materialHash < b.materialHash;
-                if (a.vertexBuf != b.vertexBuf)
-                    return a.vertexBuf < b.vertexBuf;
-                if (a.indexBuf != b.indexBuf)
-                    return a.indexBuf < b.indexBuf;
-                return static_cast<uint32_t>(a.indexFormat) < static_cast<uint32_t>(b.indexFormat);
-            };
-            if (!std::is_sorted(m_eligibleScratch.begin(), m_eligibleScratch.end(), cmp)) {
-                std::sort(m_eligibleScratch.begin(), m_eligibleScratch.end(), cmp);
-            }
+            SortOpaqueDraws(meshVisibility != nullptr);
         }
     } // size() > 1
 

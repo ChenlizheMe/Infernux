@@ -289,7 +289,7 @@ using Snapshot = PhysicsGpuRenderBindings::Snapshot;
 bool MatchesComponent(const PhysicsTargetReference &reference, const Component *captured, const Component *live)
 {
     if (live && live == captured)
-        return reference.SameComponentIdentity(PhysicsTargetReference(live));
+        return reference.MatchesLiveComponent(*live);
     return reference.GetComponent() == captured;
 }
 
@@ -498,6 +498,14 @@ struct PhysicsGpuRenderBindings::Impl
     std::shared_ptr<const Prepared> prepared;
     SnapshotPtr published;
     std::weak_ptr<const Prepared> publishedBindings;
+    // SetPoseBuffer itself changes the registry version. A complete publication
+    // can certify the resulting bindings until an author changes the registry.
+    std::optional<uint64_t> boundRendererVersion;
+    bool BindingsCurrent(const RuntimeWorld &world) const noexcept
+    {
+        return !world.render.rendererRegistryTransactionDirty &&
+               boundRendererVersion == world.render.meshRendererVersion;
+    }
     uint64_t numericalGeneration = 0;
     uint64_t nextContinuity = 0;
     uint64_t nextCoverage = 0;
@@ -612,7 +620,8 @@ PhysicsGpuRenderBindings::Capture(RuntimeWorld &world, uint64_t bodyIdentityRevi
         bool hierarchyIntact = std::all_of(pub.transforms.begin(), pub.transforms.end(), [&](const auto &node) {
             return CurrentNode(pub, node, transforms, checkFrameCache, NodeState::Active) != NodeState::Changed;
         });
-        if (hierarchyIntact && pub.meshRendererVersion == currentRendererVersion &&
+        if (hierarchyIntact && !world.render.rendererRegistryTransactionDirty &&
+            (pub.meshRendererVersion == currentRendererVersion || m_impl->BindingsCurrent(world)) &&
             pub.renderContentRevision == currentContentRevision && m_impl->entries.size() == pub.renderers.size()) {
             return m_impl->published;
         }
@@ -740,10 +749,13 @@ bool PhysicsGpuRenderBindings::NeedsExport(const Snapshot &snapshot, uint64_t nu
     if (!m_impl->published || m_impl->numericalGeneration != numericalGeneration ||
         (&snapshot != m_impl->published.get() && !SameSnapshot(snapshot, *m_impl->published)))
         return true;
+    if (m_impl->BindingsCurrent(SceneManager::Instance().CurrentWorld()))
+        return false;
     for (const auto &renderer : snapshot.renderers) {
         const auto entry = m_impl->entries.find(renderer.identity);
         if (renderer.reference.GetComponent() == renderer.identity && entry != m_impl->entries.end() &&
-            renderer.identity->GetPoseBuffer() != entry->second.source)
+            (renderer.identity->GetPoseBuffer() != entry->second.source ||
+             renderer.identity->GetDevicePose().element != entry->second.element))
             return true;
     }
     return false;
@@ -929,13 +941,15 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
     if (snapshot.lifetime != m_impl->lifetime)
         return false; // A completed old job cannot reacquire bindings after Stop.
     auto &source = m_impl->source;
-    if (authorUnchanged && source && m_impl->published == prepared.snapshot &&
+    const bool bindingsCurrent = m_impl->BindingsCurrent(SceneManager::Instance().CurrentWorld());
+    if (authorUnchanged && bindingsCurrent && source && m_impl->published == prepared.snapshot &&
         m_impl->publishedBindings.lock() == work.bindings && snapshot.continuity == m_impl->continuity) {
         source->PublishWithProducer(models, bounds, work.firstOutput, work.firstOutput, work.producer, work.sliceLease);
         m_impl->numericalGeneration = numericalGeneration;
         return true;
     }
     m_impl->publishedBindings.reset();
+    m_impl->boundRendererVersion.reset();
     auto &physics = PhysicsECSStore::Instance();
     auto &currentHierarchy = m_impl->currentHierarchy;
     currentHierarchy.resize(snapshot.transforms.size());
@@ -1012,7 +1026,8 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
         // stay fixed. Only revisit bindings that need new metadata or a rebind.
         if (!reuseSource || !entry || entry->source != source || entry->snapshot != prepared.snapshot ||
             entry->element != output || entry->actor != target.actor || entry->bodyId != target.bodyId ||
-            entry->bodyContinuity != target.continuity || current != entry->source)
+            entry->bodyContinuity != target.continuity || current != entry->source ||
+            (!bindingsCurrent && renderer->GetDevicePose().element != output))
             pendingBindings.push_back({output, entry});
     }
     bool reboundAny = false;
@@ -1062,7 +1077,7 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
         auto &entry = existing ? *existing : m_impl->entries.try_emplace(renderer).first->second;
         bool rebind = entry.source != source || entry.element != output || entry.actor != target.actor ||
                       entry.bodyId != target.bodyId || entry.bodyContinuity != target.continuity ||
-                      current != entry.source;
+                      current != entry.source || (!bindingsCurrent && renderer->GetDevicePose().element != output);
         if (!rebind && entry.snapshot != prepared.snapshot) {
             rebind = !comparison.Matches(entry.snapshot, snapshot, entry.Renderer().transform, captured.transform);
         }
@@ -1085,8 +1100,11 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
     if (reboundTargets)
         *reboundTargets = reboundAny;
     m_impl->published = prepared.snapshot;
-    if (source && m_impl->entries.size() == targetCount)
+    if (source && m_impl->entries.size() == targetCount) {
         m_impl->publishedBindings = work.bindings;
+        if (authorUnchanged && targetCount == snapshot.renderers.size())
+            m_impl->boundRendererVersion = SceneManager::Instance().GetMeshRendererVersion();
+    }
     m_impl->numericalGeneration = numericalGeneration;
     return true;
 }
@@ -1105,6 +1123,7 @@ void PhysicsGpuRenderBindings::RetireBody(uint32_t bodyId) noexcept
     m_impl->preparedLayout.reset();
     m_impl->published.reset();
     m_impl->publishedBindings.reset();
+    m_impl->boundRendererVersion.reset();
     if (m_impl->entries.empty())
         m_impl->source.reset();
 }
@@ -1123,6 +1142,7 @@ void PhysicsGpuRenderBindings::Clear() noexcept
     m_impl->preparedLayout.reset();
     m_impl->published.reset();
     m_impl->publishedBindings.reset();
+    m_impl->boundRendererVersion.reset();
     m_impl->numericalGeneration = 0;
 }
 

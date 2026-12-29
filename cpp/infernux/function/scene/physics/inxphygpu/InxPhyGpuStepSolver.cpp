@@ -597,6 +597,8 @@ ConstraintSolverConfig BuildConstraintSolverConfig(StepBuilder &b, const InxPhyG
     for (uint32_t geom = 0; geom < cfg.ng; ++geom) {
         const auto body = model.geometries[geom].indices[0];
         topology[geom][0] = body;
+        // A valid packed triangle ID can also have all bits set.
+        topology[geom][2] = model.geometries[geom].indices[1] == TriangleMesh ? 1u : 0u;
         const auto &row = model.bodies[body];
         topology[geom][1] =
             row.dofs[2] != 0 ? model.dimensions.layout[1] + row.dofs[2] - 1 : model.bodies[row.subtree[0]].hierarchy[3];

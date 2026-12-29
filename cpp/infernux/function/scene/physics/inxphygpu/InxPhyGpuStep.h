@@ -507,12 +507,13 @@ class InxPhyGpuStep
     {
         return bool(m_reports.records);
     }
-    void SeedContactReadback(uint64_t previousRecords) noexcept
+    void SeedContactReadback(uint64_t previousRecords, uint64_t addedBodies) noexcept
     {
         // Only predict the first transfer. Each step still validates the real count
         // and reads any outstanding records from its own device storage.
         const bool singleSlice = m_reports.countsBytes == sizeof(uint32_t);
-        m_contactReadbackPrefix.Seed(previousRecords, singleSlice ? m_reports.capacity : InlineContactReportCapacity);
+        m_contactReadbackPrefix.Seed(previousRecords, singleSlice ? m_reports.capacity : InlineContactReportCapacity,
+                                     addedBodies);
     }
     [[nodiscard]] uint32_t ContactReportFilterWordsPerWorld() const noexcept
     {
