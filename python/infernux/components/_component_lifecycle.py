@@ -22,6 +22,7 @@ from infernux.execution import (component_execution, close_component_execution, 
 from infernux.engine.runtime_dispatch import (
     RUNTIME_PHASE_NAMES as _RUNTIME_PHASE_NAMES,
     RUNTIME_SCHEDULER_PHASES as _RUNTIME_SCHEDULER_PHASES,
+    _callback_source_batch,
     current_runtime_epoch,
 )
 _MISSING = object()
@@ -918,7 +919,7 @@ class RuntimeExecutionScheduler:
         reload_var = _exec_mod._reload_current_var
         world_id = self.world_id
 
-        with record_commands(), execution_phase():
+        with record_commands(), execution_phase(), _callback_source_batch():
             admitted_state = simulation_state()
             ep, pl, pa, gen, wid = admitted_state
             zero_arg_guard = (

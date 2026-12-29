@@ -1128,10 +1128,13 @@ def test_custom_renderer_can_retain_commands_until_explicit_edit(ui):
     button = ui.add(UIButton)
     world = int(ui.scene._runtime_world_id)
     calls = []
+    resize = False
 
     def draw(element, renderer, **kwargs):
         calls.append(element)
-        renderer.add_text(kwargs["ui_list"], 0, 0, 20, 20, str(len(calls)))
+        renderer.add_text(kwargs["ui_list"], 0, 0, kwargs["sw"], 20, str(len(calls)))
+        if resize:
+            element.width += 20
 
     def submit(frame):
         ui.renderer.commands.clear()
@@ -1146,12 +1149,19 @@ def test_custom_renderer_can_retain_commands_until_explicit_edit(ui):
         assert submit(2) == first
         assert calls == [button]
         mark_runtime_ui_dirty(button)
-        assert submit(3) != first
+        resize = True
+        edited = submit(3)
+        assert edited != first
         assert calls == [button, button]
+        # An edit during a retained draw must reach the following source.
+        resize = False
+        settled = submit(4)
+        assert settled[0][1][3] > edited[0][1][3]
+        assert submit(5) == settled
         dispatch.register_ui_renderer("UIButton", "runtime", draw)
-        submit(4)
-        submit(5)
-        assert calls == [button] * 4
+        submit(6)
+        submit(7)
+        assert calls == [button] * 5
     finally:
         dispatch.register_ui_renderer("UIButton", "runtime", original)
 
@@ -1721,6 +1731,33 @@ def test_flow_and_native_rect_edits_keep_other_canvas_packets(ui, monkeypatch):
     # layout preparation, then move both centered siblings by half the delta.
     width = flow.width
     check_edit(lambda: flow.rect_transform.set_size_with_current_anchors(0, width + 120.0), 60.0, 60.0)
+
+
+@pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
+def test_screen_packet_resolves_geometry_and_clip_once_per_draw(ui, monkeypatch):
+    from infernux.ui import UIFrame, UIImage
+    from infernux.ui.inx_ui_screen_component import InxUIScreenComponent
+
+    parent = ui.add(UIFrame)
+    parent.clip_content = True
+    image = ui.add(UIImage, parent.game_object)
+    ui.frame()
+    reads = []
+
+    def count(method):
+        def resolve(element, *args):
+            if element is image:
+                reads.append(method.__name__)
+            return method(element, *args)
+        return resolve
+
+    for name in ("_resolved_rect_geometry", "get_effective_clip_rect"):
+        monkeypatch.setattr(InxUIScreenComponent, name, count(getattr(InxUIScreenComponent, name)))
+    image.color = [1, 0, 0, 1]
+    rebuilt, commands = ui.frame()
+    assert rebuilt and ui.extracted == [image]
+    assert reads == ["_resolved_rect_geometry", "get_effective_clip_rect"]
+    _assert_current_commands_match_fresh(ui, commands)
 
 
 @pytest.mark.parametrize('ui', [False], indirect=True, ids=['screen'])

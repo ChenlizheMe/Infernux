@@ -32,7 +32,7 @@ from infernux.ui.ui_render_dispatch import (
     runtime_ui_revision as _runtime_ui_revision,
     canvas_elements,
 )
-from infernux.ui.ui_command_packets import UICommandPackets, UIFrameViewCache
+from infernux.ui.ui_command_packets import UICommandPackets, UIFrameViewCache, _resolved_layout_key
 from infernux.ui.ui_render_revision import _get_shared_visual_revision
 from infernux.ui.ui_texture_cache import get_shared_cache as _get_tex_cache
 
@@ -1565,6 +1565,11 @@ class RuntimeScreenUISubmission:
                 ui_list, left, top, left + width_clip, top + height_clip,
             )
         try:
+            layout_key = None
+            if retained_packet:
+                layout_key = _resolved_layout_key(
+                    element, clip, canvas, logical_width, logical_height, scale_x, scale_y, text_scale,
+                )
             _ui_dispatch(
                 element, "runtime", renderer=renderer, ui_list=ui_list,
                 sx=x, sy=y, sw=width, sh=height,
@@ -1572,6 +1577,7 @@ class RuntimeScreenUISubmission:
                 scale_y=scale_y, text_scale=text_scale, get_tex_id=get_texture_id,
                 retained_packet=retained_packet,
             )
+            return layout_key
         finally:
             if clip is not None:
                 renderer.pop_clip_rect(ui_list)

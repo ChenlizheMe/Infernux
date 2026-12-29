@@ -10,7 +10,7 @@ mixins; it is the single owner of revision-aware dispatch state.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from types import FunctionType, MappingProxyType, MethodType
 import inspect
@@ -311,6 +311,39 @@ class CallbackInvocation:
     message: str = ""
 
 
+_registration = threading.local()
+
+
+@contextmanager
+def _callback_source_batch():
+    """Resolve script origins once for registrations in one synchronous dispatch.
+
+    Bound methods still validate their owner and declaration individually. Drop
+    the filesystem snapshot before yielding to the next phase or editor reload.
+    """
+    previous = getattr(_registration, "sources", None)
+    _registration.sources = {}
+    try:
+        yield
+    finally:
+        _registration.sources = previous
+
+
+def _is_callback_script(path):
+    from infernux.engine.project_context import get_project_root, get_project_script_roots, is_project_component_script
+
+    sources = getattr(_registration, "sources", None)
+    if sources is None:
+        return is_project_component_script(path)
+    root = get_project_root()
+    if root not in sources:
+        sources[root] = get_project_script_roots(), {}
+    roots, paths = sources[root]
+    if path not in paths:
+        paths[path] = is_project_component_script(path, _source_roots=roots)
+    return paths[path]
+
+
 @dataclass(frozen=True, eq=False)
 class _PublishedPythonCallback:
     """Look up a named project callback from its owner or published module."""
@@ -344,10 +377,8 @@ class _PublishedPythonCallback:
         module = sys.modules.get(declaration.__module__)
         if module is None or vars(module).get(declaration.__name__) is not declaration:
             return None
-        from infernux.engine.project_context import is_project_component_script
-
         path = getattr(module, "__file__", None)
-        if path and is_project_component_script(path):
+        if path and _is_callback_script(path):
             return cls(module.__name__, name, owner)
         return None
 
