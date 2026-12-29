@@ -2545,6 +2545,13 @@ void ComputeWorkRecipe::ValidateStorageAliases(const std::vector<uint64_t> &iden
 {
     if (identities.size() != m_slots.size())
         throw std::invalid_argument("Compute work requires one storage identity per slot");
+    // Construction already checked every same-slot conflict. Binding can
+    // only introduce a new one when two slots share nonzero storage.
+    auto storage = identities;
+    std::sort(storage.begin(), storage.end());
+    const auto bound = std::upper_bound(storage.begin(), storage.end(), uint64_t{0});
+    if (std::adjacent_find(bound, storage.end()) == storage.end())
+        return;
     for (const auto &dispatch : m_dispatches)
         ValidateWorkAliases(dispatch, identities);
     ValidateWorkIsolation(m_slots, m_ports, m_dispatches, identities);
@@ -2611,6 +2618,7 @@ ComputeWorkRecipe::ComputeWorkRecipe(ComputeHost &host, std::vector<ComputeWorkS
         }
     }
     std::vector<PrefixValue<uint32_t>> prefixes;
+    std::vector<ComputeBufferAccess> accesses;
     for (const auto &dispatch : m_dispatches) {
         if (!dispatch.kernel || !dispatch.kernel->GetHost().SharesServicesWith(m_host))
             throw std::invalid_argument("Compute work kernels must share its host");
@@ -2627,7 +2635,8 @@ ComputeWorkRecipe::ComputeWorkRecipe(ComputeHost &host, std::vector<ComputeWorkS
                 throw std::invalid_argument("Compute texture domain requires a reflected 2D or 3D graph texture: " +
                                             dispatch.textureDomain);
         }
-        std::vector<ComputeBufferAccess> accesses;
+        accesses.clear();
+        accesses.reserve(dispatch.bindings.size());
         for (const auto &binding : dispatch.bindings) {
             validateRange(binding.range);
             accesses.push_back(binding.access);

@@ -171,6 +171,19 @@ static void TestDeviceCountedPayload(ComputeHost &host, const ShaderTargetCode &
                                              Entry(program, "read_payload").workgroupSize};
     const std::vector<ComputeWorkDispatch> dispatches{makeCount, reset, makePayload, readPayload};
     const auto recipe = std::make_shared<ComputeWorkRecipe>(host, slots, ports, dispatches);
+    recipe->ValidateStorageAliases({0, 0, 0, 0});
+    recipe->ValidateStorageAliases({9, 0, 0, 1});
+    const auto invalidStorage = [&](const std::vector<uint64_t> &identities) {
+        try {
+            recipe->ValidateStorageAliases(identities);
+        } catch (const std::invalid_argument &) {
+            return true;
+        }
+        return false;
+    };
+    assert(invalidStorage({0, 0, 0}));
+    assert(invalidStorage({0, 7, 7, 0})); // Count and payload in the same dispatch.
+    assert(invalidStorage({9, 0, 0, 9})); // Request and result used by different dispatches.
     const auto instance = recipe->Instantiate();
     assert(instance);
     const auto &buffers = instance->GetBuffers();

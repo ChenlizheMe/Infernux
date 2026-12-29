@@ -876,8 +876,10 @@ PhysicsWorld::CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain, bool consumeRest
         if (!binding.nativeAuthor && !captured)
             return nullptr;
         const auto *author = binding.nativeAuthor ? binding.nativeAuthor.get() : &*captured;
-        if (const auto *body = dynamic_cast<const ArticulationBody *>(actor.rigidbody);
-            body && author->body && author->body->articulation) {
+        const auto *body = author->body && author->body->articulation
+                               ? dynamic_cast<const ArticulationBody *>(actor.rigidbody)
+                               : nullptr;
+        if (body) {
             if (!captured)
                 captured.emplace(*author);
             auto &drive = *captured->body->articulation;

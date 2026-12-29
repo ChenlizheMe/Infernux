@@ -655,7 +655,7 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
             *m_frameWorkOwner, remaining < viewSlice ? budget + (viewSlice - remaining) : 0);
 
         EditorGizmosContext gizmoCtx;
-        if (m_editorGizmos) {
+        if (sceneViewActive && m_editorGizmos) {
             gizmoCtx.gizmos = m_editorGizmos.get();
             gizmoCtx.editorTools = m_editorTools.get();
             gizmoCtx.componentGizmos = m_componentGizmos.get();
@@ -753,7 +753,11 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
         if (gameViewActive) {
             const auto _srpT2 = std::chrono::high_resolution_clock::now();
             uint32_t authorScreenSelections = 0, authorSkippedScreenSelections = 0;
-            for (const auto *view : FindGameCamerasCached()) {
+            // Only a preceding Scene view can have run a pipeline callback
+            // since checking gameViewActive. Reuse the same admitted sources
+            // on Game-only frames.
+            const auto &views = sceneViewActive ? FindGameCamerasCached() : gameCameras;
+            for (const auto *view : views) {
                 if (!shouldRenderCamera(view))
                     continue;
                 if (sceneManager.IsRuntimeWorldManagementActive()) {

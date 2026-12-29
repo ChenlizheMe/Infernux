@@ -36,7 +36,9 @@
 #include <imgui_internal.h> // for ImGui::GetDrawListSharedData()
 #include <numeric>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -254,6 +256,7 @@ struct InxScreenUIRenderer::CompletedSnapshot::Data
     InxScreenUIRenderer *renderer = nullptr;
     std::array<ImDrawList *, 3> lists{};
     std::array<std::vector<UIShaderMaterialBinding>, 3> bindings;
+    std::array<std::vector<size_t>, 3> pipelineCommands;
     std::array<std::vector<InxScreenUIRenderer::HDRColorRange>, 3> hdr;
     std::vector<InxScreenUIRenderer::WorldElementSpan> worlds;
     std::vector<InxScreenUIRenderer::ScreenElementSpan> screens;
@@ -374,10 +377,32 @@ InxScreenUIRenderer::Snapshot InxScreenUIRenderer::CaptureWorldCommands(std::sha
     data.enabled = m_enabled;
     data.selective = m_hasSelectiveWorldOcclusion;
     data.bindings = m_commandBindings;
-    for (const auto &list : data.bindings)
-        for (const auto &binding : list)
-            if (!binding.materialGuid.empty())
-                SceneManager::Instance().ObservePresentationAsset(binding.materialGuid);
+    // Keep draw order and per-command constants intact. A sealed list only
+    // needs to prepare a material once, including the built-in pipeline.
+    for (size_t index = 0; index < data.bindings.size(); ++index) {
+        const auto &list = data.bindings[index];
+        std::unordered_map<std::string_view, size_t> first;
+        bool hasBuiltin = false;
+        for (size_t i = 0; i < list.size(); ++i) {
+            const auto &binding = list[i];
+            if (binding.materialGuid.empty()) {
+                if (hasBuiltin)
+                    continue;
+                hasBuiltin = true;
+            } else {
+                const auto [it, inserted] = first.try_emplace(binding.materialGuid, i);
+                if (inserted) {
+                    SceneManager::Instance().ObservePresentationAsset(binding.materialGuid);
+                } else {
+                    // Preserve conflicting generations and invalid bindings for validation.
+                    const auto &prior = list[it->second];
+                    if (prior.generation == binding.generation && prior.pipelineKey == binding.pipelineKey)
+                        continue;
+                }
+            }
+            data.pipelineCommands[index].push_back(i);
+        }
+    }
     data.textures = m_texturePublications;
     data.hdr = {m_cameraHDRRanges, m_overlayHDRRanges, m_worldHDRRanges};
     data.worlds = m_worldElementSpans;
@@ -465,7 +490,8 @@ bool InxScreenUIRenderer::PrepareSnapshot(const Snapshot &snapshot)
     for (size_t index = 0; index < data.bindings.size(); ++index) {
         const auto domain = index == 2 ? ShaderProgramDomain::WorldUI : ShaderProgramDomain::ScreenUI;
         const size_t domainIndex = index == 2 ? 1 : 0;
-        for (const auto &binding : data.bindings[index]) {
+        for (const size_t command : data.pipelineCommands[index]) {
+            const auto &binding = data.bindings[index][command];
             if (binding.materialGuid.empty())
                 continue;
             const auto snapRejected = data.rejected.find(binding.materialGuid);
@@ -639,8 +665,15 @@ bool InxScreenUIRenderer::PrepareScreenPipelines(ScreenUIList list, const rhi::G
         m_fontTexturePublisher();
     SnapshotScope selected(*this, snapshot);
     bool ready = true;
-    for (const auto &binding : m_commandBindings[ListIndex(list)])
-        ready &= prepare(binding);
+    const auto index = ListIndex(list);
+    const auto &bindings = m_commandBindings[index];
+    if (m_selectedSnapshot) {
+        for (const size_t command : m_selectedSnapshot->pipelineCommands[index])
+            ready &= prepare(bindings[command]);
+    } else {
+        for (const auto &binding : bindings)
+            ready &= prepare(binding);
+    }
     return ready;
 }
 
@@ -2723,7 +2756,8 @@ InxScreenUIRenderer::GetRenderTextureReads(ScreenUIList list, uint32_t cullingMa
     SnapshotScope selected(*const_cast<InxScreenUIRenderer *>(this), snapshot);
     std::vector<std::shared_ptr<rhi::RenderTexture>> reads;
     const auto *drawList = GetDrawList(list);
-    if (!m_enabled || !drawList || !m_renderTextureResolver)
+    if (!m_enabled || !drawList || !m_renderTextureResolver ||
+        (m_selectedSnapshot && m_selectedSnapshot->renderTextures.empty()))
         return reads;
     const auto add = [&](int index) {
         const auto &command = drawList->CmdBuffer[index];

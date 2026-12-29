@@ -34,6 +34,13 @@ namespace infernux::physics::inxphygpu
 namespace
 {
 
+bool SameBodyTarget(const PhysicsTargetReference &a, const PhysicsTargetReference &b)
+{
+    // Handoff compares targets, not liveness. Distinct retired references
+    // still resolve to the same null target as in the full registry check.
+    return a.SameComponentIdentity(b) || a.GetComponent() == b.GetComponent();
+}
+
 struct AtomicReadbackBucket
 {
     std::atomic<uint64_t> packets{0};
@@ -1293,7 +1300,7 @@ InxPhyGpuSceneRuntime::InxPhyGpuSceneRuntime(FrameWorkOwner &work, rhi::ComputeH
                     continue;
                 const auto oldRow = oldWorld.BodyRow(id);
                 if (!oldRow || !body.actor.IsValid() || body.actor != oldWorld.bodies[*oldRow].actor ||
-                    body.bodyTarget.GetComponent() != oldWorld.bodies[*oldRow].bodyTarget.GetComponent())
+                    !SameBodyTarget(body.bodyTarget, oldWorld.bodies[*oldRow].bodyTarget))
                     continue;
                 const auto oldDrive = previous->m_layout->drive[*oldRow];
                 const auto newDrive = layout->drive[row];
@@ -1538,8 +1545,7 @@ InxPhyGpuSceneRuntime::Rebuild(const InxPhyGpuSceneSetup &setup, const InxPhyGpu
                 continue;
             const auto &after = destination.bodies[row];
             if (before.actor != after.actor || before.shapeRevision != after.shapeRevision ||
-                before.bodyTarget.GetComponent() != after.bodyTarget.GetComponent() ||
-                before.surfaces.size() != after.surfaces.size())
+                !SameBodyTarget(before.bodyTarget, after.bodyTarget) || before.surfaces.size() != after.surfaces.size())
                 throw std::invalid_argument("inxphygpu capacity replacement cannot change its accepted actors");
         }
         for (const auto &[id, before] : source.joints) {
