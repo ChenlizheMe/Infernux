@@ -6,6 +6,8 @@ import copy
 import math
 from contextlib import contextmanager
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from infernux.debug import Debug
 
@@ -19,6 +21,39 @@ from .commands import CommandContext
 from .descriptors import SelectionDomain
 from .selection import SelectionService
 from .action_journal import ActionOrigin
+
+if TYPE_CHECKING:
+    from infernux.lib import Vector3
+
+
+def iter_world_mesh_bounds(root):
+    for kind in ("MeshRenderer", "SkinnedMeshRenderer"):
+        renderer = root.get_cpp_component(kind)
+        if renderer is not None:
+            yield renderer.get_world_bounds()
+    for child in root.get_children():
+        yield from iter_world_mesh_bounds(child)
+
+
+@dataclass(frozen=True, slots=True)
+class PrefabPlacement:
+    point: Vector3
+    normal: Vector3 | None = None
+
+    def apply(self, root):
+        transform = root.transform
+        if self.normal is None:
+            transform.position = self.point
+            return
+        # The nearest corner along the surface normal can belong to a child.
+        # Measure relative to the authored pivot before moving the whole tree.
+        pivot, normal = tuple(transform.position), tuple(self.normal)
+
+        def nearest_distance(bounds):
+            return sum(n * (bounds[i if n >= 0 else i + 3] - pivot[i]) for i, n in enumerate(normal))
+
+        distance = min(map(nearest_distance, iter_world_mesh_bounds(root)), default=0.0)
+        transform.position = self.point - self.normal * distance
 
 
 class SceneObjectCommandService:
@@ -256,11 +291,20 @@ class SceneObjectCommandService:
             return False
         return bool(self.copy(context, cut=False) and self.paste(context))
 
+    def _drop_scene(self, world_id):
+        if not world_id:
+            return self._active_scene()
+        from infernux.lib import SceneManager
+
+        return SceneManager.instance().get_scene_by_world_id(world_id)
+
     def can_external_drop(
         self,
         reference: str,
         parent_id: int = 0,
         is_guid: bool = False,
+        *,
+        world_id: int = 0,
     ) -> bool:
         """Return whether a project asset can be committed into the scene.
 
@@ -271,7 +315,7 @@ class SceneObjectCommandService:
         del is_guid
         from infernux.engine.undo import UndoManager
 
-        scene = self._active_scene()
+        scene = self._drop_scene(world_id)
         manager = UndoManager.instance()
         try:
             resolved_parent_id = int(parent_id or 0)
@@ -447,15 +491,24 @@ class SceneObjectCommandService:
         reference: str,
         parent_id: int = 0,
         is_guid: bool = False,
+        *,
+        world_id: int = 0,
+        placement: PrefabPlacement | None = None,
     ) -> bool:
-        return self.instantiate_prefab_object(reference, parent_id, is_guid) is not None
+        return self.instantiate_prefab_object(
+            reference, parent_id, is_guid, world_id=world_id, placement=placement,
+        ) is not None
 
-    def instantiate_prefab_object(self, reference: str, parent_id: int = 0, is_guid: bool = False):
+    def instantiate_prefab_object(
+        self, reference: str, parent_id: int = 0, is_guid: bool = False, *,
+        world_id: int = 0, placement: PrefabPlacement | None = None,
+    ):
         """Instantiate one Prefab through the global scene mutation path."""
         from infernux.engine.prefab_manager import (
             instantiate_prefab,
             read_prefab_source_canvas,
         )
+        from infernux.engine.scene_manager import SceneFileManager
         from infernux.engine.undo import (
             CompoundCommand,
             CreateGameObjectCommand,
@@ -466,9 +519,9 @@ class SceneObjectCommandService:
         from infernux.ui.ui_canvas_utils import invalidate_canvas_cache
 
         ref = str(reference or "").strip()
-        if not self.can_external_drop(ref, parent_id, is_guid):
+        if not self.can_external_drop(ref, parent_id, is_guid, world_id=world_id):
             return None
-        scene = self._active_scene()
+        scene = self._drop_scene(world_id)
         manager = UndoManager.instance()
         if scene is None or manager is None:
             return None
@@ -511,40 +564,42 @@ class SceneObjectCommandService:
                 record_history=False,
             )
 
+        scene_files = SceneFileManager.instance()
+        containing_guid = scene_files.prefab_mode_guid if scene_files and scene_files.is_prefab_mode else ""
         try:
-            if parent is None:
+            canvas_name = ""
+            if parent is None or placement is not None:
                 canvas_name = read_prefab_source_canvas(
                     guid=prefab_guid,
                     asset_database=asset_database,
                 )
-                if canvas_name:
-                    for root in scene.get_root_objects():
-                        if str(root.name) != str(canvas_name):
-                            continue
-                        if root.get_py_component(UICanvas) is not None:
-                            parent = root
-                            break
-                    if parent is None:
-                        created_canvas = scene.create_game_object(str(canvas_name))
-                        if created_canvas is None:
-                            raise RuntimeError(
-                                f"Failed to create Canvas '{canvas_name}' for Prefab"
-                            )
-                        if created_canvas.add_py_component(UICanvas()) is None:
-                            raise RuntimeError(
-                                f"Failed to attach UICanvas to '{canvas_name}'"
-                            )
-                        invalidate_canvas_cache()
-                        parent = created_canvas
+            if parent is None and canvas_name:
+                for root in scene.get_root_objects():
+                    if root.name == canvas_name and root.get_py_component(UICanvas) is not None:
+                        parent = root
+                        break
+                if parent is None:
+                    created_canvas = scene.create_game_object(canvas_name)
+                    if created_canvas is None:
+                        raise RuntimeError(f"Failed to create Canvas '{canvas_name}' for Prefab")
+                    if created_canvas.add_py_component(UICanvas()) is None:
+                        raise RuntimeError(f"Failed to attach UICanvas to '{canvas_name}'")
+                    invalidate_canvas_cache()
+                    parent = created_canvas
 
             new_object = instantiate_prefab(
                 guid=prefab_guid,
                 scene=scene,
                 parent=parent,
                 asset_database=asset_database,
+                containing_prefab_guid=containing_guid,
             )
             if new_object is None:
                 raise RuntimeError("Prefab instantiation returned no GameObject")
+            # A Canvas root has no source canvas. Its own UI component is
+            # available only after the prefab's Python graph has been published.
+            if placement is not None and not canvas_name and new_object.get_py_component(UICanvas) is None:
+                placement.apply(new_object)
         except Exception as exc:
             rollback()
             Debug.log_error(f"Prefab instantiation failed: {exc}")
@@ -552,7 +607,7 @@ class SceneObjectCommandService:
 
         self._selection.select_scene_object(
             int(new_object.id),
-            owner_id="hierarchy",
+            owner_id="scene_view" if placement is not None else "hierarchy",
             reason="instantiate_prefab",
             record_history=False,
         )

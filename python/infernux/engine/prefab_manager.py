@@ -849,7 +849,7 @@ def save_prefab(game_object, file_path: str, asset_database=None,
 def instantiate_prefab(file_path: str = None, guid: str = None,
                        scene=None, parent=None, asset_database=None,
                        *, instantiate_in_world_space: bool = False,
-                       configure_created=None):
+                       configure_created=None, containing_prefab_guid: str = ""):
     """Instantiate a prefab into the active scene.
 
     Supply either *file_path* or *guid* (GUID is resolved via asset_database).
@@ -887,6 +887,10 @@ def instantiate_prefab(file_path: str = None, guid: str = None,
     template = _get_cached_prefab_template(file_path, resolved_guid, asset_database)
     if template is None:
         return None
+    if containing_prefab_guid and any(
+        node.get("prefab_guid") == containing_prefab_guid for node in _prefab_nodes(template)
+    ):
+        raise PrefabDocumentError("A Prefab cannot contain itself, directly or through a nested Prefab")
 
     from infernux.engine.component_restore import instantiate_game_object_document_transactionally
 

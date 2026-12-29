@@ -319,6 +319,9 @@ void BindInfernuxEditorAndUIMethods(py::class_<Infernux> &cls)
         .def("pick_scene_object_ids", &Infernux::PickSceneObjectIds, py::arg("screen_x"), py::arg("screen_y"),
              py::arg("viewport_width"), py::arg("viewport_height"),
              "Pick ordered scene object candidate IDs from screen coordinates")
+        .def("pick_scene_objects_in_rect", &Infernux::PickSceneObjectsInRect, py::arg("x0"), py::arg("y0"),
+             py::arg("x1"), py::arg("y1"), py::arg("viewport_width"), py::arg("viewport_height"),
+             py::arg("world_ui_ids") = std::vector<uint64_t>{}, "Pick object centers in a Scene-view rectangle")
         .def("pick_scene_icon_object_ids", &Infernux::PickSceneIconObjectIds, py::arg("screen_x"), py::arg("screen_y"),
              py::arg("viewport_width"), py::arg("viewport_height"),
              "Pick projected component icon quads and return their owner IDs")

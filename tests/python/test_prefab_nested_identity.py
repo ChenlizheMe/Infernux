@@ -7,6 +7,7 @@ import pytest
 from infernux.components import InxComponent, FieldType, serialized_field
 from infernux.components.ref_wrappers import ComponentRef
 from infernux.engine.prefab_manager import (
+    PrefabDocumentError,
     _read_prefab_document,
     instantiate_prefab as _instantiate_prefab,
     save_prefab,
@@ -185,6 +186,22 @@ def _make_nested(scene, tmp_path):
         assert instance is not None
     outer_path = str(tmp_path / "outer.prefab")
     return outer, inner_path, outer_path
+
+
+def test_prefab_drop_rejects_self_and_nested_source_cycles_before_creation(scene, tmp_path):
+    from types import SimpleNamespace
+
+    outer, inner_path, outer_path = _make_nested(scene, tmp_path)
+    assert save_prefab(outer, outer_path)
+    sources = {"inner-guid": inner_path, "outer-guid": outer_path}
+    database = SimpleNamespace(get_path_from_guid=sources.get)
+    before = {obj.id for obj in scene.get_all_objects()}
+    for guid in sources:
+        with pytest.raises(PrefabDocumentError, match="cannot contain itself"):
+            _instantiate_prefab(
+                guid=guid, scene=scene, parent=outer, asset_database=database, containing_prefab_guid="inner-guid",
+            )
+    assert {obj.id for obj in scene.get_all_objects()} == before
 
 
 def test_repeated_nested_prefabs_have_distinct_outer_identity_namespaces(scene, tmp_path):

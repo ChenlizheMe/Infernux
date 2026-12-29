@@ -810,7 +810,8 @@ void HierarchyPanel::HandleExternalDrop(const std::string &dropType, uint64_t pa
     }
 }
 
-void HierarchyPanel::HandleExternalDropStr(const std::string &dropType, const std::string &payload, uint64_t parentId)
+void HierarchyPanel::HandleExternalDropStr(const std::string &dropType, const std::string &payload, uint64_t parentId,
+                                           uint64_t destinationWorldId)
 {
     // In Prefab Mode, force under prefab root
     if (IsPrefabModeActive() && parentId == 0) {
@@ -821,8 +822,10 @@ void HierarchyPanel::HandleExternalDropStr(const std::string &dropType, const st
 
     if (dropType == "PREFAB_GUID" || dropType == "PREFAB_FILE") {
         const bool isGuid = (dropType == "PREFAB_GUID");
-        ExecuteEditorCommand("scene.instantiate_prefab", ExternalDropCommandArgument(payload, parentId, isGuid),
-                             "drag_drop");
+        auto argument = ExternalDropCommandArgument(payload, parentId, isGuid);
+        if (destinationWorldId)
+            argument += "\t" + std::to_string(destinationWorldId);
+        ExecuteEditorCommand("scene.instantiate_prefab", argument, "drag_drop");
     } else if (dropType == "MODEL_GUID" || dropType == "MODEL_FILE") {
         const bool isGuid = (dropType == "MODEL_GUID");
         ExecuteEditorCommand("scene.create_model", ExternalDropCommandArgument(payload, parentId, isGuid), "drag_drop");
@@ -942,7 +945,7 @@ void HierarchyPanel::RenderReorderSep(InxGUIContext *ctx, const char *sepId, std
 // Multi-drop target helper
 // ════════════════════════════════════════════════════════════════════
 
-void HierarchyPanel::RenderMultiDropTarget(InxGUIContext *ctx, uint64_t parentId)
+void HierarchyPanel::RenderMultiDropTarget(InxGUIContext *ctx, GameObject *parent)
 {
     if (ImGui::GetDragDropPayload() == nullptr)
         return;
@@ -952,13 +955,13 @@ void HierarchyPanel::RenderMultiDropTarget(InxGUIContext *ctx, uint64_t parentId
         // Accept HIERARCHY_GAMEOBJECT (uint64_t payload)
         uint64_t payload = 0;
         if (ctx->AcceptDragDropPayload(DRAG_DROP_TYPE, &payload)) {
-            HandleExternalDrop(DRAG_DROP_TYPE, payload, parentId);
+            HandleExternalDrop(DRAG_DROP_TYPE, payload, parent->GetID());
         }
         // Accept string payloads
         for (const char *dt : {"MODEL_GUID", "MODEL_FILE", "PREFAB_GUID", "PREFAB_FILE", "SCENE_FILE"}) {
             std::string strPayload;
             if (ctx->AcceptDragDropPayload(dt, &strPayload)) {
-                HandleExternalDropStr(dt, strPayload, parentId);
+                HandleExternalDropStr(dt, strPayload, parent->GetID(), parent->GetScene()->GetWorldId());
                 break;
             }
         }
@@ -1124,6 +1127,11 @@ void HierarchyPanel::RenderSceneHeader(InxGUIContext *ctx, Scene *scene)
             uint64_t draggedWorldId = 0;
             if (ctx->AcceptDragDropPayload(SCENE_DRAG_DROP_TYPE, &draggedWorldId))
                 MoveSceneAdjacent(draggedWorldId, worldId, after);
+        } else if (payloadType && (payloadType->IsDataType("PREFAB_GUID") || payloadType->IsDataType("PREFAB_FILE"))) {
+            const std::string type = payloadType->DataType;
+            std::string reference;
+            if (ctx->AcceptDragDropPayload(type, &reference))
+                HandleExternalDropStr(type, reference, 0, worldId);
         } else {
             uint64_t payload = 0;
             if (ctx->AcceptDragDropPayload(DRAG_DROP_TYPE, &payload))
@@ -1327,7 +1335,7 @@ void HierarchyPanel::RenderFlatItem(InxGUIContext *ctx, const FlatItem &item, fl
     }
 
     // ── Drop target on body → reparent as child ─────────────────
-    RenderMultiDropTarget(ctx, objId);
+    RenderMultiDropTarget(ctx, obj);
 
     ctx->PopID();
 }

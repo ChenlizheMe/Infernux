@@ -432,6 +432,17 @@ def _world_targets(elements):
     return tuple(targets)
 
 
+def world_ui_pick_ids():
+    """Only UI rendered in world space participates in Scene marquee selection."""
+    from infernux.lib import SceneManager
+
+    manager = SceneManager.instance()
+    scenes = [manager.get_scene_at(i) for i in range(manager.scene_count)]
+    scenes.append(manager.get_runtime_persistent_scene())
+    return [element.game_object.id for element in _collect_world_ui_elements(*scenes)
+            if element.enabled and element.game_object is not None]
+
+
 def pick_world_ui_object_ids(scene, ray_origin, ray_direction, persistent_scene=None,
                              *, camera=None, viewport_height=None):
     """Return precise Canvas-free UI editor hits, nearest first.

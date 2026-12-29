@@ -4928,6 +4928,10 @@ class Infernux:
     def pick_scene_object_ids(
         self, screen_x: float, screen_y: float, viewport_width: float, viewport_height: float
     ) -> List[int]: ...
+    def pick_scene_objects_in_rect(
+        self, x0: float, y0: float, x1: float, y1: float, viewport_width: float, viewport_height: float,
+        world_ui_ids: Sequence[int] = ...,
+    ) -> List[int]: ...
     def pick_scene_icon_object_ids(
         self, screen_x: float, screen_y: float, viewport_width: float, viewport_height: float
     ) -> List[int]: ...

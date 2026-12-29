@@ -109,6 +109,34 @@ def _project_path_for_selection(target: SelectionTarget) -> str:
     return _project_asset_path_for_guid(target.document_id or target.target_id)
 
 
+def _external_drop_args(context: CommandContext):
+    payload = context.payload
+    reference = str(payload.get("reference", "") or "").strip()
+    try:
+        parent_id = int(payload.get("parent_id", 0) or 0)
+    except (TypeError, ValueError):
+        return None
+    if reference and parent_id >= 0:
+        return reference, parent_id, bool(payload.get("is_guid", False))
+    return None
+
+
+def _prefab_drop_command(scene_commands: SceneObjectCommandService) -> BoundPanelCommand:
+    def can_drop(context):
+        args = _external_drop_args(context)
+        return args is not None and scene_commands.can_external_drop(
+            *args, world_id=context.payload.get("world_id", 0),
+        )
+
+    def drop(context):
+        args = _external_drop_args(context)
+        return args is not None and scene_commands.instantiate_prefab(
+            *args, world_id=context.payload.get("world_id", 0), placement=context.payload.get("placement"),
+        )
+
+    return BoundPanelCommand(drop, can_drop)
+
+
 def hierarchy_panel_interaction(
     scene_commands: SceneObjectCommandService,
     *,
@@ -124,19 +152,6 @@ def hierarchy_panel_interaction(
         except (AttributeError, TypeError, ValueError):
             return None
         return (kind, parent_id) if kind and parent_id >= 0 else None
-
-    def external_drop_args(context: CommandContext):
-        payload = context.payload
-        reference = str(payload.get("reference", "") or "").strip()
-        try:
-            parent_id = int(payload.get("parent_id", 0) or 0)
-        except (TypeError, ValueError):
-            return None
-        return (
-            reference,
-            parent_id,
-            bool(payload.get("is_guid", False)),
-        ) if reference and parent_id >= 0 else None
 
     def rename_args(context: CommandContext):
         payload = context.payload
@@ -239,23 +254,14 @@ def hierarchy_panel_interaction(
                     lambda _context: _request_search_focus(panel),
                     lambda _context: True,
                 ),
-                "scene.instantiate_prefab": BoundPanelCommand(
-                    lambda context: bool(
-                        (args := external_drop_args(context)) is not None
-                        and scene_commands.instantiate_prefab(*args)
-                    ),
-                    lambda context: bool(
-                        (args := external_drop_args(context)) is not None
-                        and scene_commands.can_external_drop(*args)
-                    ),
-                ),
+                "scene.instantiate_prefab": _prefab_drop_command(scene_commands),
                 "scene.create_model": BoundPanelCommand(
                     lambda context: bool(
-                        (args := external_drop_args(context)) is not None
+                        (args := _external_drop_args(context)) is not None
                         and scene_commands.create_model(*args)
                     ),
                     lambda context: bool(
-                        (args := external_drop_args(context)) is not None
+                        (args := _external_drop_args(context)) is not None
                         and scene_commands.can_external_drop(*args)
                     ),
                 ),
@@ -1258,6 +1264,7 @@ def scene_view_panel_interaction(
                 lambda context: _deselect(context, "scene_view_deselect"),
                 _can_deselect,
             ),
+            "scene.instantiate_prefab": _prefab_drop_command(scene_commands),
             "scene.align_to_camera": BoundPanelCommand(
                 lambda _context: panel._align_object_to_camera(),
                 scene_commands.has_selection,
@@ -1295,6 +1302,7 @@ def scene_view_panel_interaction(
         "edit.duplicate",
         "edit.deselect",
         *tool_specs,
+        "scene.instantiate_prefab",
         "scene.align_to_camera",
         "scene.frame_selected",
         "scene.set_coordinate_space",

@@ -1,6 +1,7 @@
 """SceneViewPickingMixin — extracted from SceneViewPanel."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 
 from infernux.lib import InxGUIContext
 from .theme import Theme
@@ -84,65 +85,107 @@ def _object_ray_depth(object_id: int, ray_origin, ray_direction) -> float:
     return (float(pos.x) - ox) * dx + (float(pos.y) - oy) * dy + (float(pos.z) - oz) * dz
 
 
+@dataclass(slots=True)
+class _SelectionGesture:
+    start: tuple[float, float]
+    world_id: int
+    additive: bool
+    transient_token: str
+    dragging: bool = False
+
+
 class SceneViewPickingMixin:
     """SceneViewPickingMixin method group for SceneViewPanel."""
 
+    def _handle_prefab_drop(self, ctx: InxGUIContext, vp: ViewportInfo, scene_files):
+        # The Project panel owns the active mouse item throughout the drag.
+        if not ctx.begin_drag_drop_target_rect(
+            vp.image_min_x, vp.image_min_y, vp.image_max_x, vp.image_max_y, "##ScenePrefabDrop",
+        ):
+            return
+        try:
+            kind = ctx.get_drag_drop_payload_type()
+            if kind not in ("PREFAB_GUID", "PREFAB_FILE"):
+                return
+            reference = ctx.accept_drag_drop_payload(kind)
+        finally:
+            ctx.end_drag_drop_target()
+        if not reference:
+            return
+
+        from infernux.engine.interaction import CommandSource
+        from infernux.lib import SceneManager
+
+        parent_id = 0
+        if scene_files and scene_files.is_prefab_mode:
+            roots = SceneManager.instance().get_active_scene().get_root_objects()
+            if not roots:
+                return
+            parent_id = roots[0].id
+        ray = self._engine.screen_to_world_ray(*vp.mouse_local(ctx), vp.width, vp.height)
+        if ray is None:
+            return
+        self.execute_owned_command(
+            "scene.instantiate_prefab",
+            source=CommandSource.DRAG_DROP,
+            payload={
+                "reference": reference,
+                "is_guid": kind == "PREFAB_GUID",
+                "parent_id": parent_id,
+                "placement": self._prefab_drop_placement(ray),
+            },
+        )
+
+    def _prefab_drop_placement(self, ray):
+        """Prefer a solid surface, then the ground grid or camera focus depth."""
+        from infernux.engine.interaction.scene_objects import PrefabPlacement
+        from infernux.lib import Vector3
+        from infernux.physics import Physics
+
+        origin, direction = ray[:3], ray[3:]
+        camera = self._engine.editor_camera
+        hit = Physics.raycast(origin, direction, max_distance=camera.far_clip, query_triggers=False)
+        if hit is not None and hit.distance > 0:
+            return PrefabPlacement(hit.point, hit.normal)
+        distance = -origin[1] / direction[1] if abs(direction[1]) > 1e-5 else 0.0
+        if not camera.near_clip < distance < camera.far_clip:
+            distance = camera.focus_distance
+        return PrefabPlacement(Vector3(*(o + d * distance for o, d in zip(origin, direction))))
+
+    def _cancel_scene_selection(self):
+        if self._selection_gesture is not None:
+            from infernux.engine.interaction import TransientInteractionService
+
+            TransientInteractionService.instance().end(self._selection_gesture.transient_token)
+            self._selection_gesture = None
+        self._pending_scene_pick = None
+
     def _handle_picking_and_selection(self, ctx, vp, gizmo_consumed, overlay_hovered,
                                       is_scene_hovered, play_border_clr):
-        """Handle object picking, box-select, and play-mode border drawing."""
-        self._poll_scene_object_pick()
+        """Classify each left press once, without publishing a click before a drag."""
+        if self._camera_capture_active or ctx.is_mouse_button_down(1) or ctx.is_mouse_button_down(2):
+            self._cancel_scene_selection()
+        elif ctx.is_mouse_button_clicked(0):
+            self._cancel_scene_selection()
+            if is_scene_hovered and not gizmo_consumed and not overlay_hovered:
+                from infernux.engine.interaction import TransientInteractionService
 
-        if (is_scene_hovered and not gizmo_consumed
-                and not overlay_hovered
-                and ctx.is_mouse_button_clicked(0)
-                and not self._box_select_active):
-            ctrl = ctx.is_key_down(_keys.KEY_LEFT_CTRL) or ctx.is_key_down(_keys.KEY_RIGHT_CTRL)
-            picked_id = self._pick_scene_object(ctx, vp)
-            world_ui_pick = picked_id in getattr(
-                self, "_last_world_ui_pick_ids", ()
-            )
-            icon_pick = picked_id in getattr(self, "_last_scene_icon_pick_ids", ())
-            defer_mesh_selection = (
-                not ctrl
-                and picked_id > 0
-                and not world_ui_pick
-                and not icon_pick
-                and _has_mesh_pick_geometry(picked_id)
-            )
-            if self._on_object_picked and not defer_mesh_selection:
-                self._on_object_picked(picked_id, ctrl)
-            # Canvas-free UI is picked against its exact authored quad.  The
-            # delayed scene object-ID pass does not encode every UI primitive
-            # (text glyphs in particular), so it must not replace this precise
-            # result with the geometry rendered behind the element.
-            if not world_ui_pick:
-                self._request_scene_pick_refinement(
-                    ctx,
-                    vp,
-                    picked_id,
-                    ctrl,
-                    selection_deferred=defer_mesh_selection,
+                additive = (self._is_ctrl_down(ctx) or ctx.is_key_down(_keys.KEY_LEFT_SHIFT)
+                            or ctx.is_key_down(_keys.KEY_RIGHT_SHIFT))
+                token = TransientInteractionService.instance().begin(
+                    self.window_id, self._cancel_scene_selection, kind="scene_selection",
+                    token_id=f"{self.window_id}:scene_selection",
                 )
+                self._selection_gesture = _SelectionGesture(vp.mouse_local(ctx), self.viewed_world_id, additive, token)
+        else:
+            self._poll_scene_object_pick()
 
-        # Box-select
-        if self._box_select_active:
-            lx, ly = vp.mouse_local(ctx)
-            self._box_select_end = (lx, ly)
-
-            if not ctx.is_mouse_button_down(0):
-                self._finalize_box_select(ctx, vp)
-                self._box_select_active = False
+        gesture = self._selection_gesture
+        if gesture is not None:
+            if gesture.world_id != self.viewed_world_id:
+                self._cancel_scene_selection()
             else:
-                sx, sy = self._box_select_start
-                ex, ey = self._box_select_end
-                min_x = vp.image_min_x + min(sx, ex)
-                min_y = vp.image_min_y + min(sy, ey)
-                max_x = vp.image_min_x + max(sx, ex)
-                max_y = vp.image_min_y + max(sy, ey)
-                ctx.draw_filled_rect(min_x, min_y, max_x, max_y,
-                                     0.3, 0.5, 0.9, 0.15)
-                ctx.draw_rect(min_x, min_y, max_x, max_y,
-                              0.3, 0.5, 0.9, 0.8, thickness=1.0)
+                self._update_scene_selection(ctx, vp, gesture)
 
         # Play-mode border
         if play_border_clr is not None:
@@ -153,9 +196,48 @@ class SceneViewPickingMixin:
                 thickness=Theme.BORDER_THICKNESS,
             )
 
+    def _update_scene_selection(self, ctx, vp, gesture):
+        x0, y0 = gesture.start
+        x, y = vp.mouse_local(ctx)
+        x1, y1 = min(max(x, 0.0), vp.width), min(max(y, 0.0), vp.height)
+        dpi = ctx.get_dpi_scale()
+        if not gesture.dragging:
+            gesture.dragging = (x1 - x0) ** 2 + (y1 - y0) ** 2 >= (4.0 * dpi) ** 2
+
+        if not ctx.is_mouse_button_down(0):
+            self._cancel_scene_selection()
+            if gesture.dragging:
+                self._finalize_box_select(vp, x0, y0, x1, y1, gesture.additive)
+            else:
+                self._select_scene_point(vp, gesture.start, gesture.additive)
+            return
+
+        if gesture.dragging:
+            left, right = vp.image_min_x + min(x0, x1), vp.image_min_x + max(x0, x1)
+            top, bottom = vp.image_min_y + min(y0, y1), vp.image_min_y + max(y0, y1)
+            color = Theme.ROLE_ACCENT
+            ctx.draw_filled_rect(left, top, right, bottom, *color[:3], 0.13, 0.0)
+            ctx.draw_rect(left, top, right, bottom, *color, dpi, 0.0)
+
+    def _select_scene_point(self, vp, point, additive):
+        picked_id = self._pick_scene_object(point, vp)
+        world_ui_pick = picked_id in self._last_world_ui_pick_ids
+        defer_mesh_selection = (
+            not additive and picked_id > 0 and not world_ui_pick
+            and picked_id not in self._last_scene_icon_pick_ids
+            and _has_mesh_pick_geometry(picked_id)
+        )
+        if self._on_object_picked and not defer_mesh_selection:
+            self._on_object_picked(picked_id, additive)
+        # World UI has already been picked against its precise authored quad.
+        if not world_ui_pick:
+            self._request_scene_pick_refinement(
+                point, vp, picked_id, additive, selection_deferred=defer_mesh_selection,
+            )
+
     def _request_scene_pick_refinement(
         self,
-        ctx,
+        point,
         vp,
         cpu_picked_id: int,
         ctrl: bool,
@@ -181,7 +263,7 @@ class SceneViewPickingMixin:
         if not self._engine or ctrl or cpu_picked_id in getattr(self, "_last_scene_icon_pick_ids", ()):
             return
 
-        local_x, local_y = vp.mouse_local(ctx)
+        local_x, local_y = point
         if local_x < 0 or local_y < 0 or local_x > vp.width or local_y > vp.height:
             return
 
@@ -407,90 +489,29 @@ class SceneViewPickingMixin:
 
         return int(SelectionService.instance().primary_scene_object_id() or 0)
 
-    def _finalize_box_select(self, ctx: InxGUIContext, vp: ViewportInfo):
-        """Complete a box-select drag: find objects inside the rectangle."""
-        sx, sy = self._box_select_start
-        ex, ey = self._box_select_end
-        min_x, max_x = min(sx, ex), max(sx, ex)
-        min_y, max_y = min(sy, ey), max(sy, ey)
-
-        # Too small? Treat as a deselect click
-        if abs(max_x - min_x) < 5 and abs(max_y - min_y) < 5:
-            if self._on_object_picked:
-                self._on_object_picked(0, False)
-            return
-
-        # Gather all scene objects and project them to screen space
-        from infernux.lib import SceneManager
-        manager = SceneManager.instance()
-        if manager.scene_count <= 0 or not self._engine:
-            return
-
-        native = self._engine.get_native_engine()
-        if not native:
-            return
-
-        selected_ids = []
-        all_objects = (
-            obj
-            for scene_index in range(int(manager.scene_count))
-            for obj in manager.get_scene_at(scene_index).get_all_objects()
-        )
-        for obj in all_objects:
-            t = obj.get_transform()
-            if t is None:
-                continue
-            # Canvas-free UI is ordinary world geometry and participates in
-            # Scene selection.  Only UI actually owned by a screen Canvas is
-            # excluded from the world-space box query.
-            from infernux.ui.inx_ui_screen_component import InxUIScreenComponent
-            _skip = any(
-                isinstance(_pc, InxUIScreenComponent) and not _pc.is_world_space()
-                for _pc in obj.get_py_components()
-            )
-            if _skip:
-                continue
-            pos = t.position
-            sp = native.editor_camera.world_to_screen_point(pos.x, pos.y, pos.z)
-            if min_x <= sp.x <= max_x and min_y <= sp.y <= max_y:
-                selected_ids.append(obj.id)
-
-        ctrl = ctx.is_key_down(_keys.KEY_LEFT_CTRL) or ctx.is_key_down(_keys.KEY_RIGHT_CTRL)
-
-        from infernux.engine.interaction import SelectionService
-
-        selection = SelectionService.instance()
+    def _finalize_box_select(self, vp, x0, y0, x1, y1, additive):
         from infernux.engine.interaction import EditorInteractionCore
 
+        self._pick_cycle_candidates = []
+        self._pick_cycle_index = -1
+        ids = self._engine.pick_scene_objects_in_rect(x0, y0, x1, y1, vp.width, vp.height)
+        if not ids and additive:
+            return
         core = EditorInteractionCore.instance()
-        if core is None:
-            raise RuntimeError("Box selection requires EditorInteractionCore")
         with core.scene_objects.user_action("Box Select GameObjects"):
-            if selected_ids:
-                selection.box_select_scene_objects(
-                    selected_ids,
-                    additive=ctrl,
-                    owner_id="scene_view",
-                    record_history=True,
-                )
-            elif not ctrl:
-                selection.clear(reason="scene_box_clear", record_history=True)
-            primary = selection.snapshot.primary
-            if primary is not None:
-                core.navigation.reveal(
-                    primary,
-                    record_history=True,
-                    activate_panel=False,
-                )
+            changed = core.selection.box_select_scene_objects(ids, additive=additive, owner_id="scene_view")
+            primary = core.selection.snapshot.primary
+            if changed and primary is not None:
+                core.navigation.reveal(primary, record_history=True, activate_panel=False)
 
-    def _pick_scene_object(self, ctx: InxGUIContext, vp: ViewportInfo) -> int:
-        """Pick scene object under mouse cursor with repeated-click cycling."""
+    def _pick_scene_object(self, point, vp: ViewportInfo) -> int:
+        """Pick a single pixel, cycling through candidates on repeated clicks."""
         self._last_world_ui_pick_ids = ()
         self._last_scene_icon_pick_ids = ()
         if not self._engine:
             return 0
 
-        local_x, local_y = vp.mouse_local(ctx)
+        local_x, local_y = point
 
         # Clamp within viewport
         if local_x < 0 or local_y < 0 or local_x > vp.width or local_y > vp.height:
