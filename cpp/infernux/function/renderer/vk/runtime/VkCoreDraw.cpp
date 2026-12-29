@@ -1633,10 +1633,12 @@ void InxVkCoreModular::DrawSceneFiltered(
 
     const auto previousPose = [&](size_t index) -> const RenderPoseBinding & {
         const auto &draw = *eligibleDraws[index].dc;
-        const auto *previous =
-            motionHistory ? (hasDirect ? m_previousMotionScratch[index]
-                                       : motionHistory->Previous(draw.identity, draw.skinContinuity, draw.devicePose))
-                          : nullptr;
+        // Ordinary transforms already have their history in the instance
+        // stream. Device poses need a fresh lookup here because recording an
+        // earlier batch can grow the history table and relocate its entries.
+        if (!draw.devicePose.value || !motionHistory)
+            return draw.devicePose;
+        const auto *previous = motionHistory->Previous(draw.identity, draw.skinContinuity, draw.devicePose);
         return previous ? previous->devicePose : draw.devicePose;
     };
     const auto samePoseSources = [&](size_t first, size_t second) {
@@ -1660,6 +1662,7 @@ void InxVkCoreModular::DrawSceneFiltered(
     // Resolve once, after instance preparation has finished replacing streams.
     VkBuffer visibleInstances = VK_NULL_HANDLE;
     VkBuffer indirectArguments = VK_NULL_HANDLE;
+    VkDescriptorSet visibleGlobals = VK_NULL_HANDLE;
     auto emitBatch = [&]() {
         if (batchInstanceCount == 0)
             return;
@@ -1798,8 +1801,15 @@ void InxVkCoreModular::DrawSceneFiltered(
             emitBatch();
             continue;
         }
-        const VkDescriptorSet poseGlobals = ResolvePoseGlobalsBinding(globalsDescSet, dc.devicePose, previousPose(idx),
-                                                                      indirect ? meshVisibility->active : nullptr);
+        VkDescriptorSet poseGlobals = globalsDescSet;
+        if (dc.devicePose.value) {
+            poseGlobals = ResolvePoseGlobalsBinding(globalsDescSet, dc.devicePose, previousPose(idx),
+                                                    indirect ? meshVisibility->active : nullptr);
+        } else if (indirect) {
+            if (!visibleGlobals)
+                visibleGlobals = ResolvePoseGlobalsBinding(globalsDescSet, {}, {}, meshVisibility->active);
+            poseGlobals = visibleGlobals;
+        }
 
         if (resolved.requiresMaterialBuffer &&
             !m_materialPipelineManager.GetDescriptorManager().IsDescriptorSetComplete(descriptorSet)) {

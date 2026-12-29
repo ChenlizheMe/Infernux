@@ -479,6 +479,9 @@ static void TestRetiredCameraMaterials(SceneManager &manager)
         bridge.PrepareFrame(false);
         auto result = CullView(bridge, camera, true);
         assert(result.visibleDrawCallsRef && result.visibleDrawCallsRef->size() == 1);
+        assert(result.visibleDrawCallsRef == &result.worldOwner->DrawCalls().drawCalls);
+        assert(result.visibleDrawCallsRef == result.shadowDrawCallsRef);
+        assert(CullView(bridge, camera, true).visibleDrawCallsRef == result.visibleDrawCallsRef);
         std::weak_ptr<InxMaterial> retiredMaterial = result.visibleDrawCallsRef->front().material;
         assert(retiredMaterial.lock() != retiredAuthor.lock());
         // An explicitly retained immutable publication must remain usable.
@@ -787,6 +790,10 @@ int main()
     assert(afterParameter && afterParameter->parameterBlock);
     assert(afterParameter->parameterBlock == leftRenderer->GetParameterBlock(0));
     assert(leftParameterChanged.visibleListRevision != leftMaterialAssigned.visibleListRevision);
+    // Refreshing a filtered selection must leave held slots immutable.
+    assert(!beforeParameter->parameterBlock && beforeParameter->castsShadows);
+    assert(!shadowDisabled->castsShadows && !shadowDisabled->receivesShadows);
+    assert(leftParameterChanged.visibleDrawCallsRef != &leftParameterChanged.worldOwner->DrawCalls().drawCalls);
 
     // A shared material may feed multiple submeshes while each material slot
     // retains an independent renderer parameter publication. Removing one

@@ -24,7 +24,11 @@ uint32_t InxVkCoreModular::PrepareMeshInstanceStream(const std::vector<SortableD
 
     const uint32_t frameIndex = m_currentFrame % m_maxFramesInFlight;
     const auto &streams = m_instanceStreams[frameIndex];
-    const size_t totalEligible = eligibleDraws.size();
+    // GPU visibility batches use a separate instance stream. Keep direct
+    // draws at their sorted offsets, including gaps between direct batches.
+    size_t totalEligible = eligibleDraws.size();
+    while (totalEligible && eligibleDraws[totalEligible - 1].visibilityBatch != UINT32_MAX)
+        --totalEligible;
     uint32_t writeBase = m_instanceWriteOffset;
     // InstanceAuxBuffer contents are just as immutable as model matrices for a
     // static, unskinned publication. Keep one uploaded copy in every
@@ -55,18 +59,19 @@ uint32_t InxVkCoreModular::PrepareMeshInstanceStream(const std::vector<SortableD
     const size_t requiredInstances = writeBase + totalEligible;
     if (!reusedStaticRange && totalEligible > 0) {
         size_t requiredBoneMatrices = m_skinPaletteWriteOffset;
-        if (motionHistory) {
-            m_previousMotionScratch.clear();
-            m_previousMotionScratch.reserve(totalEligible);
-        }
-        for (const auto &entry : eligibleDraws) {
+        if (motionHistory)
+            m_previousMotionScratch.resize(totalEligible);
+        for (size_t i = 0; i < totalEligible; ++i) {
+            const auto &entry = eligibleDraws[i];
+            if (entry.visibilityBatch != UINT32_MAX)
+                continue;
             const auto *palette = entry.dc->skinBoneMatrices.get();
             const auto boneCount = palette ? palette->size() : 0;
             size_t copies = 1;
             if (motionHistory) {
                 const auto *previous =
                     motionHistory->Previous(entry.dc->identity, entry.dc->skinContinuity, entry.dc->devicePose);
-                m_previousMotionScratch.push_back(previous);
+                m_previousMotionScratch[i] = previous;
                 if (HasPreviousSkinPalette(previous, palette))
                     ++copies;
             }
@@ -79,7 +84,7 @@ uint32_t InxVkCoreModular::PrepareMeshInstanceStream(const std::vector<SortableD
 
         auto *matrices = static_cast<glm::mat4 *>(streams[InstanceStreams::Models].mapped);
         for (size_t i = 0; i < totalEligible; ++i) {
-            if (!eligibleDraws[i].dc->devicePose.value) {
+            if (eligibleDraws[i].visibilityBatch == UINT32_MAX && !eligibleDraws[i].dc->devicePose.value) {
                 matrices[writeBase + i] = eligibleDraws[i].dc->worldMatrix;
                 if (uploadedBytes)
                     *uploadedBytes += sizeof(glm::mat4);
@@ -89,6 +94,8 @@ uint32_t InxVkCoreModular::PrepareMeshInstanceStream(const std::vector<SortableD
         if (needsInstanceAuxiliary) {
             auto *auxiliaryData = static_cast<GPUInstanceAuxData *>(streams[InstanceStreams::Auxiliary].mapped);
             for (size_t i = 0; i < totalEligible; ++i) {
+                if (eligibleDraws[i].visibilityBatch != UINT32_MAX)
+                    continue;
                 const DrawCall &draw = *eligibleDraws[i].dc;
                 const uint64_t pickingId = draw.pickingObjectId != 0 ? draw.pickingObjectId : draw.objectId;
                 const auto *previous = motionHistory ? m_previousMotionScratch[i] : nullptr;
@@ -143,10 +150,12 @@ uint32_t InxVkCoreModular::PrepareMeshInstanceStream(const std::vector<SortableD
         };
 
         for (size_t i = 0; i < totalEligible; ++i) {
+            if (eligibleDraws[i].visibilityBatch != UINT32_MAX)
+                continue;
             skinInstances[writeBase + i] = resolveSkinData(i);
+            if (uploadedBytes)
+                *uploadedBytes += sizeof(GPUSkinInstanceData);
         }
-        if (uploadedBytes)
-            *uploadedBytes += totalEligible * sizeof(GPUSkinInstanceData);
         m_instanceWriteOffset = static_cast<uint32_t>(requiredInstances);
         if (staticUnskinnedSequence) {
             const auto staleRange = std::remove_if(
