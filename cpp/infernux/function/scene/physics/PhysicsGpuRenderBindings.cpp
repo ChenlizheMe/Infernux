@@ -983,8 +983,7 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
         const auto currentContinuity = m_impl->continuity.find(target.bodyId);
         if (pivot != captured.pivot || renderer->GetLocalBoundsMin() != captured.boundsMin ||
             renderer->GetLocalBoundsMax() != captured.boundsMax || state == NodeState::Changed ||
-            target.continuity !=
-                (currentContinuity != m_impl->continuity.end() ? currentContinuity->second : 0)) {
+            target.continuity != (currentContinuity != m_impl->continuity.end() ? currentContinuity->second : 0)) {
             allPublished = false;
             continue;
         }

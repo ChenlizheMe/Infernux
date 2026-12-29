@@ -1127,8 +1127,8 @@ void SceneRenderExtractor::CollectRenderables(RenderWorldFrame &frame)
 
     // Pose readback and extraction consume the same active set. In particular,
     // avoid walking the parent chain of every mesh twice during a rebuild.
-    const bool preparePoses = activeScene->GetPhysicsBackend() == PhysicsBackend::GPU &&
-                              SceneManager::Instance().IsPlaying();
+    const bool preparePoses =
+        activeScene->GetPhysicsBackend() == PhysicsBackend::GPU && SceneManager::Instance().IsPlaying();
     std::vector<Transform *> cpuPoseTransforms;
     std::vector<MeshRenderer *> active;
     active.reserve(meshRenderers.size());
