@@ -315,6 +315,7 @@ struct RenderFrameResult
     bool pendingStepView = false;
     bool waitingForDisplayWork = false;
     uint64_t queuedDisplayWorld = 0;
+    bool gameAwaitingDesktop = false;
 };
 
 class InxRenderer

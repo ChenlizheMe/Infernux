@@ -867,6 +867,17 @@ class TestRigidbodyStateBatch:
             assert {tuple(sorted(pair)) for pair in events["collider_ids"].tolist()} == expected
             overflow = next(row for row in reads if row["purpose"] == "contact_reports_overflow")
             assert overflow["standalone_packets"] == 0
+            # A complete receipt must consume the extra allowance for the rebuild,
+            # even when several substeps share the inline stream.
+            rebuilt = next(row for row in reads if row["purpose"] == "contact_reports_inline")
+            _physics_play.frames(1, dt)
+            with _physics_play.scope():
+                reads = SceneManager.instance().get_physics_readback_stats(reset=True)
+                events = PublicPhysics.get_contact_events()
+            assert {tuple(sorted(pair)) for pair in events["collider_ids"].tolist()} == expected
+            steady = next(row for row in reads if row["purpose"] == "contact_reports_inline")
+            assert steady["transfer_bytes"] < rebuilt["transfer_bytes"]
+            assert next(row for row in reads if row["purpose"] == "contact_reports_overflow")["standalone_packets"] == 0
         finally:
             with _physics_play.scope():
                 PublicPhysics.set_contact_event_stream_enabled(False)

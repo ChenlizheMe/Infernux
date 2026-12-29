@@ -611,21 +611,24 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     SyncPrimaryScreenRequest();
     const bool allowGameViews = allowViewportViews || (gatePlayerScreen && gameFrameRate > 0 && !windowSuspended &&
                                                        sceneManager.IsPlaying() && !sceneManager.IsPaused());
-    uint64_t pacedWorld = 0;
     // A docked Game view uses the same live image as the Player. Separate
     // platform windows and Scene views still own independent render turns.
     const bool paceDockedGame = !m_guiPlayerMode && pace && !explicitDelta && sceneManager.IsPlaying() &&
                                 !sceneManager.IsPaused() && !sceneViewActive && !m_gui->HasPlatformWindows();
-    if (allowGameViews && (pacePlayer || paceDockedGame) && !stepping && !needsWindowCapture) {
+    const bool paceGame = allowGameViews && (pacePlayer || paceDockedGame) && !stepping && !needsWindowCapture;
+    const auto unrecordedGame = [this]() -> uint64_t {
         // The live desktop image samples the latest accepted Game output at record time.
         // Keep one image ahead of presentation, without overwriting a frame still awaiting its
         // first desktop recording. Explicit consumers and offscreen cameras remain due.
-        const auto output = GameScreens().Find(PrimaryScreenWorldId());
+        const auto world = PrimaryScreenWorldId();
+        const auto output = GameScreens().Find(world);
         if (output && output->lastAccepted && output->lastAccepted->generation == output->generation &&
             output->lastAccepted->sequence > output->guiRecordedSequence && !output->PresentationFallback() &&
             output->HasPresentationConsumer() && m_gui->IsTextureReferencedByCurrentDrawData(output->liveGuiTextureId))
-            pacedWorld = PrimaryScreenWorldId();
-    }
+            return world;
+        return 0;
+    };
+    const auto pacedWorld = paceGame ? unrecordedGame() : 0;
     const auto shouldRenderCamera = [this, allowGameViews, pacedWorld](const RenderViewData *camera) {
         return ShouldRenderGameCamera(camera, allowGameViews && (!pacedWorld || camera->worldId != pacedWorld));
     };
@@ -1385,7 +1388,17 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     // A completed Game image waiting for its first desktop recording prevents
     // the World from publishing another one until the FIFO slot is returned.
     const auto queuedDisplayWorld = idleDisplay && pacedWorld && m_vkCore->HasQueuedPresentation() ? pacedWorld : 0;
-    return {true, renderSubmitted, presentation.acceptedNs, pendingStepView, waitingForDisplayWork, queuedDisplayWorld};
+    // A Game-only submission may have produced the very image the next
+    // desktop turn will sample. It was not yet visible to the pacing check.
+    const bool gameAwaitingDesktop =
+        !desktopSubmitted && paceGame && (pacedWorld || (renderSubmitted && gameViewActive && unrecordedGame()));
+    return {true,
+            renderSubmitted,
+            presentation.acceptedNs,
+            pendingStepView,
+            waitingForDisplayWork,
+            queuedDisplayWorld,
+            gameAwaitingDesktop};
 }
 
 // ============================================================================

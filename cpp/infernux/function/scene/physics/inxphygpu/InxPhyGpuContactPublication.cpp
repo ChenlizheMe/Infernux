@@ -118,8 +118,11 @@ DecodeInxPhyGpuContactFrameFast(const std::vector<InxPhyGpuContactReport> &repor
             cachedA = resolveGeometry(context, endpoints[0]);
             cachedB = resolveGeometry(context, endpoints[1]);
         }
-        auto a = cachedA;
-        auto b = cachedB;
+        // The sorted range owns the final use of both endpoint references.
+        // Only another subshape of this pair needs a copy of the base targets.
+        const bool moreOfPair = endPos < order.size() && order[endPos].pairKey == firstOrder.pairKey;
+        auto a = moreOfPair ? cachedA : std::move(cachedA);
+        auto b = moreOfPair ? cachedB : std::move(cachedB);
         if (endpoints[2] != NoModelIndex)
             a.subshape = endpoints[2];
         if (endpoints[3] != NoModelIndex)

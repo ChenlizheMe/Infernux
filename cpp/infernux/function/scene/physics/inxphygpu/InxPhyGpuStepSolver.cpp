@@ -1231,8 +1231,12 @@ ContactResponse AppendAvbdSolver(StepBuilder &b, const InxPhyGpuModel &model, co
     const std::initializer_list<Use> sortUses{{0, cfg.settings, R}, {5, dyn.mass, R}, {7, graph, RW}};
     b.dispatches.push_back(graphPass("sort_avbd_incidence", blocks, sortUses));
     if (blocks <= maxSharedColorBlocks) {
-        b.dispatches.push_back(
-            graphWorlds("color_and_pack_avbd_single_world", {{0, cfg.settings, R}, {7, graph, RW}, {8, grids, RW}}));
+        // Four bodies per packed word, at least 256 lanes on every target.
+        // Omit the unused per-lane arrays and unrolled rounds for small graphs.
+        constexpr uint32_t singleTileBlocks = 4 * 256;
+        const auto *entry =
+            blocks <= singleTileBlocks ? "color_and_pack_avbd_single_tile" : "color_and_pack_avbd_single_world";
+        b.dispatches.push_back(graphWorlds(entry, {{0, cfg.settings, R}, {7, graph, RW}, {8, grids, RW}}));
     } else {
         const auto colorToW = graphPass("color_avbd_to_w", blocks, bodyGraph);
         const auto colorToZ = graphPass("color_avbd_to_z", blocks, bodyGraph);

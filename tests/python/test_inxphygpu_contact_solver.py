@@ -1072,6 +1072,42 @@ def test_avbd_coloring_keeps_sorted_rows_and_only_preceding_neighbors(tmp_path, 
         contracts.close()
 
 
+def test_small_avbd_graph_packs_the_same_color_ranges_at_the_tile_boundary(tmp_path, engine):
+    contracts = _NativeContactContracts(tmp_path, engine)
+    source = '#include "contact_avbd_graph.slang"\n'
+    try:
+        header = 14
+        for bodies in (3, 1023, 1024):
+            # Independent pairs, with a dependency across the first and last packed words.
+            pairs = [(0, bodies - 1), *[(i, i + 1) for i in range(1, bodies - 2, 2)]]
+            graph = np.zeros((header + bodies + 2 * len(pairs), 4), np.uint32)
+            graph[0, 1] = 2 * len(pairs)
+            for row, (a, b) in enumerate(pairs):
+                for lane, body in enumerate((a, b)):
+                    first = 2 * row + lane
+                    graph[header + body] = (first, 1, 0xffffffff, 0xffffffff)
+                    graph[header + bodies + first] = (row, 1, 0, a if lane else 0xffffffff)
+            settings = np.zeros((4, 4), np.uint32)
+            settings[0, 2] = len(pairs)
+            settings[1, 1:3] = (6 * bodies, 1)
+            bound = {0: contracts.buffer(settings)}
+            for entry in ("color_and_pack_avbd_single_world", "color_and_pack_avbd_single_tile"):
+                bound[7] = contracts.buffer(graph)
+                bound[8] = contracts.buffer(np.zeros((15, 4), np.uint32))
+                contracts.run(entry, source, bound)
+                packed = contracts.read(bound[7]).reshape(-1, 4)
+                dispatch = contracts.read(bound[8]).reshape(-1, 4)
+                for color in range(2):
+                    first, count, large, medium = packed[1 + color]
+                    assert (count, large, medium) == (len(pairs), 0, 0)
+                    assert dispatch[color, 0] == (len(pairs) + 15) // 16
+                    # Independent bodies reserve their slots in unspecified order.
+                    ids = packed[header + first:header + first + count, 3]
+                    np.testing.assert_array_equal(np.sort(ids), sorted(p[color] for p in pairs))
+    finally:
+        contracts.close()
+
+
 def test_sweep_emits_the_last_contact_across_uint32_pair_boundary(tmp_path, engine):
     contracts = _NativeContactContracts(tmp_path, engine)
     try:

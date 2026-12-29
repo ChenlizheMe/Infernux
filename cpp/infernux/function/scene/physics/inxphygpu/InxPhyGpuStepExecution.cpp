@@ -817,12 +817,15 @@ InxPhyGpuStep::ReadSingleSliceContactReports(uint32_t count, rhi::ComputeReadbac
 }
 
 std::shared_ptr<rhi::PreparedComputeBatch> InxPhyGpuStep::PrepareContactReports(const std::vector<uint32_t> &counts,
-                                                                                uint32_t inlineCount) const
+                                                                                uint32_t inlineCount,
+                                                                                uint64_t inlineBytes) const
 {
     // Learn the raw compact count, including rejected worlds whose earlier
     // substeps can still occupy that shared prefix. Only accepted rows are read.
     m_contactReadbackPrefix.Observe(inlineCount, InlineContactReportCapacity);
     constexpr auto recordBytes = sizeof(InxPhyGpuContactReport);
+    if (ContactReportReadbackPrefix::Fits(inlineCount, inlineBytes, recordBytes))
+        return {};
     std::vector<rhi::BufferCopyRegion> ranges;
     uint64_t total = 0;
     for (size_t slice = 0; slice < counts.size(); ++slice) {

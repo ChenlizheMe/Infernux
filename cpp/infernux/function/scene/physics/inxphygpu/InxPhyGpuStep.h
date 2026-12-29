@@ -499,7 +499,8 @@ class InxPhyGpuStep
     /// A reporting step appends device counts to its receipt. Publish the
     /// accepted records in substep/world order through one host readback.
     [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
-    PrepareContactReports(const std::vector<uint32_t> &acceptedCounts, uint32_t inlineCount) const;
+    PrepareContactReports(const std::vector<uint32_t> &acceptedCounts, uint32_t inlineCount,
+                          uint64_t inlineBytes) const;
     [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
     ReadSingleSliceContactReports(uint32_t count, rhi::ComputeReadback &prefix,
                                   std::vector<InxPhyGpuContactReport> &reports) const;

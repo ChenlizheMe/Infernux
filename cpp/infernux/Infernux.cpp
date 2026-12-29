@@ -719,12 +719,12 @@ void Infernux::FinishFrame(const RenderFrameResult &result)
         !m_renderer || (!result.submitted && sceneManager.HasPendingRuntimeSteps() &&
                         !(interactiveRun && m_renderer->HasPendingGameScreenCompletion()));
     if (interactiveRun && !canWaitWithoutGraphics && sceneManager.HasPendingRuntimeContinuation() &&
-        (sceneManager.IsRuntimeFramePaced() || !result.submitted)) {
+        (sceneManager.IsRuntimeFramePaced() || !result.submitted || result.gameAwaitingDesktop)) {
         // Give a submitted Fixed packet a short wait after input and drawing.
         // The next Host can poll it again independently of the game deadline.
         pacingDeadline = Clock::now() + std::chrono::microseconds(500);
     }
-    sceneManager.ContinueRuntimeFrames(m_frameWork, pacingDeadline, canWaitWithoutGraphics);
+    sceneManager.ContinueRuntimeFrames(m_frameWork, pacingDeadline, canWaitWithoutGraphics, result.gameAwaitingDesktop);
     const auto continuationEnd = samplePerformanceFrame ? Clock::now() : Clock::time_point{};
     const bool pending =
         m_frameWork.AdvanceLate([this, foregroundReady] { return BackgroundGpuAvailability(foregroundReady); });

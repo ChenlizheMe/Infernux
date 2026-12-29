@@ -991,7 +991,7 @@ void SceneManager::ServiceRuntimeFrames(FrameWorkOwner &work, float hostDeltaTim
 }
 
 void SceneManager::ContinueRuntimeFrames(FrameWorkOwner &work, std::chrono::steady_clock::time_point pacingDeadline,
-                                         bool graphicsOpportunityUnused)
+                                         bool graphicsOpportunityUnused, bool gameAwaitingDesktop)
 {
     const auto allowance = std::exchange(m_runtimeContinuationNanoseconds, 0);
     if (!allowance || m_runtimeFrameWork != &work || !work.IsAccepting())
@@ -1046,7 +1046,9 @@ void SceneManager::ContinueRuntimeFrames(FrameWorkOwner &work, std::chrono::stea
             return;
         }
         pacingDeadline = drainSubmittedGpuFixed ? (start + std::chrono::milliseconds(8)) : Clock::time_point::max();
-    } else if (drainSubmittedGpuFixed) {
+    } else if (drainSubmittedGpuFixed && !gameAwaitingDesktop) {
+        // Only extend the host's short poll when the next desktop recording
+        // is not already owed a Game image from the previous simulation step.
         pacingDeadline = (std::max)(pacingDeadline, start + std::chrono::milliseconds(8));
     }
     if (start >= pacingDeadline) {

@@ -162,7 +162,7 @@ class SceneManager
                                    uint64_t acceptedNs) noexcept;
     [[nodiscard]] std::vector<RuntimeWorld::FixedStepTimingSample> GetFixedStepTimings() const;
     void ContinueRuntimeFrames(FrameWorkOwner &work, std::chrono::steady_clock::time_point pacingDeadline,
-                               bool graphicsOpportunityUnused);
+                               bool graphicsOpportunityUnused, bool gameAwaitingDesktop = false);
     [[nodiscard]] bool HasPendingRuntimeContinuation() const noexcept
     {
         return m_runtimeContinuationNanoseconds != 0;

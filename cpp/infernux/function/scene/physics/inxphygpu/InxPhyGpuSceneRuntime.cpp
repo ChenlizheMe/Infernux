@@ -3397,19 +3397,20 @@ void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result
                     }
                 }
             }
-            if (acceptedTotal != 0 && acceptedCounts.size() == 1) {
+            if (acceptedCounts.size() == 1) {
                 next = m_step->ReadSingleSliceContactReports(acceptedCounts.front(), *inlineReceipt,
                                                              result.contacts.front());
                 inlinePayloadRecords = result.contacts.front().size();
-            } else if (acceptedTotal == 0 && acceptedCounts.size() == 1) {
-                (void)m_step->ReadSingleSliceContactReports(0u, *inlineReceipt, result.contacts.front());
-            } else if (acceptedTotal != 0) {
+            } else {
                 uint32_t inlineTotal = UINT32_MAX;
                 if (counts.size() >= (acceptedCounts.size() + 1u) * sizeof(uint32_t))
                     std::memcpy(&inlineTotal, counts.data() + acceptedCounts.size() * sizeof(uint32_t),
                                 sizeof(uint32_t));
-                if (ContactReportReadbackPrefix::Fits(inlineTotal, inlineReceipt->GetByteSize(),
-                                                      sizeof(InxPhyGpuContactReport))) {
+                next = m_step->PrepareContactReports(acceptedCounts, inlineTotal, inlineReceipt->GetByteSize());
+                if (next) {
+                    for (size_t row = 0; row < acceptedCounts.size(); ++row)
+                        result.contacts[row].resize(acceptedCounts[row]);
+                } else if (acceptedTotal != 0) {
                     std::vector<InxPhyGpuContactReport> inlineRecords(inlineTotal);
                     inlineReceipt->ReadPrefixInto(inlineRecords.empty() ? nullptr : inlineRecords.data(),
                                                   uint64_t{inlineTotal} * sizeof(InxPhyGpuContactReport));
@@ -3424,10 +3425,6 @@ void InxPhyGpuSceneRuntime::FinishAcceptedFixed(InxPhyGpuFixedPublication result
                             ++inlinePayloadRecords;
                         }
                     }
-                } else {
-                    next = m_step->PrepareContactReports(acceptedCounts, inlineTotal);
-                    for (size_t row = 0; row < acceptedCounts.size(); ++row)
-                        result.contacts[row].resize(acceptedCounts[row]);
                 }
             }
             const uint64_t readEndNs = SteadyClockNs();

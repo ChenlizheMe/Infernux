@@ -867,7 +867,7 @@ void sort_avbd_incidence(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupInd
 
 void avbdPackOverflowComponents(uint worldBase, uint bodyBase, uint schedule, uint count);
 
-void colorAvbdSingleWorldCore<let Pack : bool>(uint world, uint lane)
+void colorAvbdSingleWorldCore<let Pack : bool, let WordsPerThread : uint>(uint world, uint lane)
 {
     const uint2 address = avbdGraphWorld(world);
     const uint worldBase = address.x;
@@ -881,10 +881,10 @@ void colorAvbdSingleWorldCore<let Pack : bool>(uint world, uint lane)
     const uint referenceBase = bodyBase + blocks;
     const uint wordCount = (blocks + 3u) / 4u;
     const uint tiles = (wordCount + AvbdColorGroupWidth - 1u) / AvbdColorGroupWidth;
-    uint localPacked[AvbdColorWordsPerThread];
-    uint localTiers[AvbdColorWordsPerThread];
-    uint localFirst[AvbdColorWordsPerThread][4];
-    uint localState[AvbdColorWordsPerThread][4];
+    uint localPacked[WordsPerThread];
+    uint localTiers[WordsPerThread];
+    uint localFirst[WordsPerThread][4];
+    uint localState[WordsPerThread][4];
     bool anyUncolored = false;
     if (lane < 3u)
         graphColorRemaining[lane].store(0u);
@@ -899,7 +899,7 @@ void colorAvbdSingleWorldCore<let Pack : bool>(uint world, uint lane)
         }
     }
     [ForceUnroll]
-    for (uint t = 0u; t < AvbdColorWordsPerThread; ++t)
+    for (uint t = 0u; t < WordsPerThread; ++t)
     {
         const uint wordIdx = t * AvbdColorGroupWidth + lane;
         uint initWord = 0u;
@@ -971,7 +971,7 @@ void colorAvbdSingleWorldCore<let Pack : bool>(uint world, uint lane)
             const uint nextBank = (round + 1u) % 3u;
             bool stillUncolored = false;
             [ForceUnroll]
-            for (uint t = 0u; t < AvbdColorWordsPerThread; ++t)
+            for (uint t = 0u; t < WordsPerThread; ++t)
             {
                 const uint wordIdx = t * AvbdColorGroupWidth + lane;
                 if (t < tiles && wordIdx < wordCount)
@@ -1017,7 +1017,7 @@ void colorAvbdSingleWorldCore<let Pack : bool>(uint world, uint lane)
     if (!Pack)
     {
         [ForceUnroll]
-        for (uint t = 0u; t < AvbdColorWordsPerThread; ++t)
+        for (uint t = 0u; t < WordsPerThread; ++t)
         {
             const uint wordIdx = t * AvbdColorGroupWidth + lane;
             if (t < tiles && wordIdx < wordCount)
@@ -1039,7 +1039,7 @@ void colorAvbdSingleWorldCore<let Pack : bool>(uint world, uint lane)
     }
 
     [ForceUnroll]
-    for (uint t = 0u; t < AvbdColorWordsPerThread; ++t)
+    for (uint t = 0u; t < WordsPerThread; ++t)
     {
         const uint wordIdx = t * AvbdColorGroupWidth + lane;
         if (t < tiles && wordIdx < wordCount)
@@ -1127,7 +1127,7 @@ void colorAvbdSingleWorldCore<let Pack : bool>(uint world, uint lane)
 #endif
 
     [ForceUnroll]
-    for (uint t = 0u; t < AvbdColorWordsPerThread; ++t)
+    for (uint t = 0u; t < WordsPerThread; ++t)
     {
         const uint wordIdx = t * AvbdColorGroupWidth + lane;
         if (t < tiles && wordIdx < wordCount)
@@ -1160,7 +1160,7 @@ void colorAvbdSingleWorldCore<let Pack : bool>(uint world, uint lane)
     const uint4 options = graphSettings[1];
     const uint schedule = avbdOverflowScheduleBase(blocks, graphSettings[0].z, options.z, world);
     [ForceUnroll]
-    for (uint t = 0u; t < AvbdColorWordsPerThread; ++t)
+    for (uint t = 0u; t < WordsPerThread; ++t)
     {
         const uint wordIdx = t * AvbdColorGroupWidth + lane;
         if (t < tiles && wordIdx < wordCount)
@@ -1202,7 +1202,7 @@ void colorAvbdSingleWorldCore<let Pack : bool>(uint world, uint lane)
     }
 
     [ForceUnroll]
-    for (uint t = 0u; t < AvbdColorWordsPerThread; ++t)
+    for (uint t = 0u; t < WordsPerThread; ++t)
     {
         const uint wordIdx = t * AvbdColorGroupWidth + lane;
         if (t < tiles && wordIdx < wordCount)
@@ -1239,14 +1239,21 @@ void colorAvbdSingleWorldCore<let Pack : bool>(uint world, uint lane)
 [numthreads(AvbdColorGroupWidth, 1, 1)]
 void color_avbd_single_world(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    colorAvbdSingleWorldCore<false>(group.x, lane);
+    colorAvbdSingleWorldCore<false, AvbdColorWordsPerThread>(group.x, lane);
 }
 
 [shader("compute")]
 [numthreads(AvbdColorGroupWidth, 1, 1)]
 void color_and_pack_avbd_single_world(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    colorAvbdSingleWorldCore<true>(group.x, lane);
+    colorAvbdSingleWorldCore<true, AvbdColorWordsPerThread>(group.x, lane);
+}
+
+[shader("compute")]
+[numthreads(AvbdColorGroupWidth, 1, 1)]
+void color_and_pack_avbd_single_tile(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+    colorAvbdSingleWorldCore<true, 1u>(group.x, lane);
 }
 
 // Multi-workgroup fallback for worlds exceeding 8,192 independent bodies.
