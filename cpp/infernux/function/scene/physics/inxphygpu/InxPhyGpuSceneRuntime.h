@@ -8,6 +8,7 @@
 #include "../PhysicsContactPublication.h"
 #include "../PhysicsECSStore.h"
 #include "../PhysicsGpuRenderBindings.h"
+#include "../PhysicsInitializationTiming.h"
 #include "../PhysicsJointReaction.h"
 #include "../PhysicsRaycastHit.h"
 #include "../PhysicsShapeState.h"
@@ -461,6 +462,10 @@ class InxPhyGpuSceneRuntime final
     {
         return m_lastFixedDeviceNs;
     }
+    [[nodiscard]] const PhysicsInitializationTiming &InitializationTiming() const noexcept
+    {
+        return m_initializationTiming;
+    }
     void PlanInitialFixed(bool hasCommands, bool reportContacts) noexcept
     {
         m_initialFixed =
@@ -758,6 +763,7 @@ class InxPhyGpuSceneRuntime final
     uint64_t m_lastFixedSubmitNs = 0;
     uint64_t m_lastFixedCompleteNs = 0;
     uint64_t m_lastFixedDeviceNs = 0;
+    PhysicsInitializationTiming m_initializationTiming;
     Packet m_packetKind = Packet::Initialize;
     struct InitialFixed
     {

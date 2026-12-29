@@ -865,6 +865,7 @@ set(INFERNUX_ALL_CPP_RUNTIME_FILES
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/scene/physics/PhysicsGpuRenderPoses.cpp"
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/scene/physics/PhysicsGpuRenderPoses.h"
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/scene/physics/PhysicsGpuWork.h"
+    "${CMAKE_SOURCE_DIR}/cpp/infernux/function/scene/physics/PhysicsInitializationTiming.h"
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/scene/physics/PhysicsJointReaction.h"
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/scene/physics/PhysicsLayers.h"
     "${CMAKE_SOURCE_DIR}/cpp/infernux/function/scene/physics/PhysicsMass.cpp"

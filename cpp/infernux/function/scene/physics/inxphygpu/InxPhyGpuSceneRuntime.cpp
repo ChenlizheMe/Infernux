@@ -2864,7 +2864,11 @@ void InxPhyGpuSceneRuntime::Finish()
             (std::max)(uint64_t{1}, (m_lastFixedCompleteNs - m_lastFixedSubmitNs) / m_receipt->fixedTicks);
         m_lastFixedDeviceNs = 0;
     }
-    if (const auto measured = m_receipt->completion.GetDeviceElapsedNanoseconds()) {
+    const auto measured = m_receipt->completion.GetDeviceElapsedNanoseconds();
+    if (kind == Packet::Initialize)
+        m_initializationTiming = {m_receipt->submitWallNs, finishWallNs, static_cast<uint64_t>(measured.value_or(0)), 1,
+                                  measured.has_value()};
+    if (measured) {
         const auto nanos = static_cast<uint64_t>(*measured);
         m_work.ObserveResource(FrameWorkResource::Gpu, nanos, m_receipt->opportunity, m_receipt->gpuGrant);
         if (m_receipt->fixedTicks) {

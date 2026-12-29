@@ -1419,6 +1419,7 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
                 stepTiming->physicsSubmitNs = world.physics->lastStepSubmitNs;
                 stepTiming->physicsCompleteNs = world.physics->lastStepCompleteNs;
                 stepTiming->physicsDeviceNs = world.physics->lastStepDeviceNs;
+                stepTiming->physicsInitialization = world.physics->lastStepInitialization;
             } else {
                 const uint64_t nowNs = GameFrameClockNanoseconds();
                 stepTiming->physicsSubmitNs = nowNs;
@@ -1970,6 +1971,7 @@ size_t SceneManager::StepWorldsParallel(const std::vector<uint64_t> &worldIds, f
                 stepTiming->physicsSubmitNs = world->physics->lastStepSubmitNs;
                 stepTiming->physicsCompleteNs = world->physics->lastStepCompleteNs;
                 stepTiming->physicsDeviceNs = world->physics->lastStepDeviceNs;
+                stepTiming->physicsInitialization = world->physics->lastStepInitialization;
             } else {
                 const uint64_t nowNs = GameFrameClockNanoseconds();
                 stepTiming->physicsSubmitNs = nowNs;

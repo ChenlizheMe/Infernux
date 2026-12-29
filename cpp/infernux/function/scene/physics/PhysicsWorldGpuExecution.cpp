@@ -851,6 +851,7 @@ void PhysicsDomain::BeginInxPhyGpuFixed(ContactStreamIdentity identity, PhysicsF
     nativeFixedAdmission->collisionSteps = admittedSubsteps;
     nativeFixedAdmission->initialImpactScale = gpuCapacityScale.ccdImpacts;
     lastStepSubmitNs = lastStepCompleteNs = lastStepDeviceNs = 0;
+    lastStepInitialization = {};
     physics.m_pendingGpuFixed.push_back(this);
     gpuTargetAuthors.reset();
     AcceptGpuJointEdits();
@@ -1061,6 +1062,9 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed(bool collectPausedGroup)
                 auto &admission = *domain->nativeFixedAdmission;
                 auto &fixed = fixedMembers[member];
                 admission.batchRow = fixed.row;
+                // A reused runtime may have initialized during scene loading or an earlier Fixed.
+                // Recompute this for each attempt so only the rebuilding members count a retry.
+                admission.initializesLayout = !reuse;
                 admission.fixedTicks = fixedTicks;
                 if (!admission.capacityRetry)
                     admission.remainingTicks = fixedTicks;
@@ -1209,6 +1213,8 @@ bool PhysicsDomain::PublishInxPhyGpuFixed()
     auto retryState = completed->TakeCapacityState(admission.batchRow);
     const auto attemptStart = id.fixedStepIndex - admission.fixedTicks + 1;
     if (const auto &runtime = admission.batch->runtime) {
+        if (admission.initializesLayout)
+            lastStepInitialization.Append(runtime->InitializationTiming());
         if (lastStepSubmitNs == 0)
             lastStepSubmitNs = runtime->LastFixedSubmitNs();
         lastStepCompleteNs = runtime->LastFixedCompleteNs();

@@ -374,10 +374,22 @@ def test_parallel_gpu_capacity_retry_preserves_cpu_and_gpu_peer(parallel_physics
     assert clock(gpu_peer) == (gpu_peer_before[0] + 1, gpu_peer_before[1] + 1)
     gpu_done = _fixed_timing(manager, gpu, gpu_before[0] + 1)
     peer_done = _fixed_timing(manager, gpu_peer, gpu_peer_before[0] + 1)
+    cpu_done = _fixed_timing(manager, cpu, cpu_before[0] + 1)
     assert gpu_done["physics_submit_ns"] == peer_done["physics_submit_ns"] > 0
     assert gpu_done["physics_complete_ns"] > peer_done["physics_complete_ns"]
+    assert gpu_done["physics_init_count"] > peer_done["physics_init_count"]
+    assert 0 < gpu_done["physics_init_submit_ns"] <= gpu_done["physics_init_complete_ns"]
+    assert gpu_done["physics_init_complete_ns"] <= gpu_done["physics_complete_ns"]
+    assert gpu_done["init_wall_ms"] == pytest.approx(
+        (gpu_done["physics_init_complete_ns"] - gpu_done["physics_init_submit_ns"]) * 1e-6
+    )
+    assert gpu_done["init_device_ms"] == pytest.approx(gpu_done["physics_init_device_ns"] * 1e-6)
+    if not gpu_done["physics_init_device_available"]:
+        assert gpu_done["physics_init_device_ns"] == 0
+    assert cpu_done["physics_init_count"] == 0
+    assert not cpu_done["physics_init_device_available"]
     assert 0 < peer_done["published_ns"] < gpu_done["physics_complete_ns"]
-    assert 0 < _fixed_timing(manager, cpu, cpu_before[0] + 1)["published_ns"] < gpu_done["physics_complete_ns"]
+    assert 0 < cpu_done["published_ns"] < gpu_done["physics_complete_ns"]
     for identity, bodies in ((gpu, gpu_bodies), (gpu_peer, peer_bodies)):
         with _Infernux._RuntimeWorldScope(identity):
             assert bodies[-1].velocity.x == pytest.approx(3.0, abs=1e-5)
@@ -526,6 +538,11 @@ def test_gpu_shared_resident_window_retries_only_rejected_world(scene, _physics_
     gpu_done = _fixed_timing(manager, gpu, before[0] + ticks)
     peer_done = _fixed_timing(manager, peer, peer_before[0] + ticks)
     assert gpu_done["batched_ticks"] == peer_done["batched_ticks"] == ticks
+    # The original layout was already resident. Only the retry needs a new one.
+    assert peer_done["physics_init_count"] == 0
+    assert peer_done["physics_init_submit_ns"] == peer_done["physics_init_complete_ns"] == 0
+    assert gpu_done["physics_init_count"] > 0
+    assert gpu_done["physics_init_submit_ns"] >= gpu_done["physics_submit_ns"]
     # Equal first submission identifies the actual shared operation, while
     # the later completion proves that only the overflowing world reran.
     assert gpu_done["physics_submit_ns"] == peer_done["physics_submit_ns"] > 0

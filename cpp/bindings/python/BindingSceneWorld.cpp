@@ -1085,6 +1085,12 @@ void BindSceneManager(py::module_ &m)
                     row["physics_submit_ns"] = s.physicsSubmitNs;
                     row["physics_complete_ns"] = s.physicsCompleteNs;
                     row["physics_device_ns"] = s.physicsDeviceNs;
+                    const auto &init = s.physicsInitialization;
+                    row["physics_init_submit_ns"] = init.submitNs;
+                    row["physics_init_complete_ns"] = init.completeNs;
+                    row["physics_init_device_ns"] = init.deviceNs;
+                    row["physics_init_device_available"] = init.deviceAvailable;
+                    row["physics_init_count"] = init.count;
                     row["published_ns"] = s.publishedNs;
                     row["snapshot_published_ns"] = s.snapshotPublishedNs;
                     row["present_accepted_ns"] = s.presentAcceptedNs;
@@ -1093,6 +1099,8 @@ void BindSceneManager(py::module_ &m)
                     };
                     row["fixed_update_ms"] = deltaMs(s.fixedUpdateStartNs, s.fixedUpdateEndNs);
                     row["submit_queue_ms"] = deltaMs(s.fixedUpdateEndNs, s.physicsSubmitNs);
+                    row["init_wall_ms"] = deltaMs(init.submitNs, init.completeNs);
+                    row["init_device_ms"] = static_cast<double>(init.deviceNs) * 1e-6;
                     row["device_compute_ms"] = static_cast<double>(s.physicsDeviceNs) * 1e-6;
                     row["solver_wall_ms"] = deltaMs(s.physicsSubmitNs, s.physicsCompleteNs);
                     row["publish_delay_ms"] = deltaMs(s.physicsCompleteNs, s.publishedNs);
@@ -1105,7 +1113,8 @@ void BindSceneManager(py::module_ &m)
                 return result;
             },
             "Return recent per-fixed-step lifecycle timestamps linking FixedUpdate, GPU/CPU physics, publication, "
-            "snapshot, and presentation")
+            "snapshot, and presentation. Initialization covers only GPU layout initialization packets for this "
+            "Fixed batch. The wall span includes intervening retries. Device time is zero if unavailable.")
         .def(
             "get_physics_readback_stats",
             [](const SceneManager &, bool reset) {

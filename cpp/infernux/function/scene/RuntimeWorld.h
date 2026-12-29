@@ -1,6 +1,7 @@
 #pragma once
 
 #include "WorldStoreBundle.h"
+#include "physics/PhysicsInitializationTiming.h"
 
 #include <algorithm>
 #include <array>
@@ -77,6 +78,7 @@ class RuntimeWorld final
         uint64_t physicsSubmitNs = 0;
         uint64_t physicsCompleteNs = 0;
         uint64_t physicsDeviceNs = 0;
+        PhysicsInitializationTiming physicsInitialization;
         uint64_t publishedNs = 0;
         uint64_t snapshotPublishedNs = 0;
         uint64_t presentAcceptedNs = 0;

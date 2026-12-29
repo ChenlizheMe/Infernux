@@ -384,15 +384,20 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
 #if INFERNUX_FRAME_PROFILE
     double gpuPrepareMs = 0.0;
 #endif
-    const auto prepareGpuFrame = [&](bool collectRetired, uint64_t timeoutNanoseconds = 0) {
+    const auto prepareGpuFrame = [&](bool finalAttempt, uint64_t timeoutNanoseconds = 0) {
         const auto waitStart =
             samplePerformanceFrame ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 #if INFERNUX_FRAME_PROFILE
         const auto start = std::chrono::high_resolution_clock::now();
 #endif
-        const bool ready = m_vkCore->TryPrepareCurrentFrame(timeoutNanoseconds);
-        if (ready && collectRetired)
+        bool ready = m_vkCore->TryPrepareCurrentFrame(timeoutNanoseconds);
+        if (ready || finalAttempt) {
             m_vkCore->CollectRetiredGpuResources();
+            // Retirement also observes graphics fences. Claim a slot that
+            // finished during collection before dropping this opportunity.
+            if (!ready)
+                ready = m_vkCore->TryPrepareCurrentFrame();
+        }
         if (samplePerformanceFrame)
             performanceSample.gpuWaitMs +=
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart).count();
@@ -406,7 +411,7 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
     // Input capture belongs to the host frame. Its draw data can be rebuilt
     // even while the GPU still owns the presentation slot.
     m_guiBuildMs = 0.0;
-    bool slotReady = guiScheduled && prepareGpuFrame(true);
+    bool slotReady = guiScheduled && prepareGpuFrame(false);
     if (guiScheduled) {
         const auto start = std::chrono::high_resolution_clock::now();
         const auto updateViewedWorld = [this, &bridge](bool prepare) {
@@ -513,8 +518,6 @@ RenderFrameResult InxRenderer::DrawFrame(bool pace)
             performanceSample.sceneMs = m_sceneUpdateMs;
             performanceSample.guiMs = m_guiBuildMs;
         }
-        if (m_vkCore)
-            m_vkCore->CollectRetiredGpuResources();
         sceneManager.FinishStepPresentation(false);
         runDeferredTasks();
         RequestFullSpeedFrame();
