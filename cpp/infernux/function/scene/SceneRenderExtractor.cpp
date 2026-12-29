@@ -1125,34 +1125,30 @@ void SceneRenderExtractor::CollectRenderables(RenderWorldFrame &frame)
     frame.m_proxies.reserve(meshRenderers.size());
     m_sceneSources.reserve(meshRenderers.size());
 
-    if (activeScene->GetPhysicsBackend() == PhysicsBackend::GPU && SceneManager::Instance().IsPlaying()) {
-        // Before the first device-pose publication these renderers still need
-        // CPU matrices. Read their accepted World poses together; individual
-        // Transform getters would otherwise submit one GPU readback per body.
-        std::vector<Transform *> cpuPoseTransforms;
+    // Pose readback and extraction consume the same active set. In particular,
+    // avoid walking the parent chain of every mesh twice during a rebuild.
+    const bool preparePoses = activeScene->GetPhysicsBackend() == PhysicsBackend::GPU &&
+                              SceneManager::Instance().IsPlaying();
+    std::vector<Transform *> cpuPoseTransforms;
+    std::vector<MeshRenderer *> active;
+    active.reserve(meshRenderers.size());
+    if (preparePoses)
         cpuPoseTransforms.reserve(meshRenderers.size());
-        // Pose buffers are created with an initial value. Freeze each distinct
-        // source during collection, after preparing all required CPU reads.
-        for (MeshRenderer *renderer : meshRenderers) {
-            if (!renderer || !renderer->IsEnabled())
-                continue;
-            auto *object = renderer->GetGameObject();
-            if (!object || !object->IsActiveInHierarchy())
-                continue;
-            if (!renderer->GetPoseBuffer() || renderer->RequiresCpuPoseForGeometry())
-                cpuPoseTransforms.push_back(object->GetTransform());
-        }
-        PhysicsWorld::Instance().PrepareCpuPoseReads(cpuPoseTransforms, true);
-    }
-
     for (MeshRenderer *renderer : meshRenderers) {
         if (!renderer || !renderer->IsEnabled())
             continue;
-
-        GameObject *obj = renderer->GetGameObject();
+        auto *obj = renderer->GetGameObject();
         if (!obj || !obj->IsActiveInHierarchy())
             continue;
+        active.push_back(renderer);
+        if (preparePoses && (!renderer->GetPoseBuffer() || renderer->RequiresCpuPoseForGeometry()))
+            cpuPoseTransforms.push_back(obj->GetTransform());
+    }
+    if (preparePoses)
+        PhysicsWorld::Instance().PrepareCpuPoseReads(cpuPoseTransforms, true);
 
+    for (MeshRenderer *renderer : active) {
+        auto *obj = renderer->GetGameObject();
         const bool plainMesh = typeid(*renderer) == typeid(MeshRenderer);
         auto *skin = plainMesh ? nullptr : dynamic_cast<SkinnedMeshRenderer *>(renderer);
         if (!obj->IsStatic() || renderer->GetPoseBuffer() || skin)
@@ -1751,12 +1747,28 @@ void SceneRenderExtractor::SortRenderables(RenderWorldFrame &frame)
     // - Lower queue = render first (opaque before transparent)
     // - Within same queue, sort by material pointer (minimize state changes)
 
-    std::vector<size_t> order(frame.m_proxies.size());
-    for (size_t i = 0; i < order.size(); ++i)
+    // Keep the comparison keys contiguous. The full proxies include matrices,
+    // bounds and device bindings that are cold during the sort.
+    struct SortKey
+    {
+        int32_t renderQueue;
+        uintptr_t materialSortKey;
+    };
+    std::vector<SortKey> keys;
+    keys.reserve(frame.m_proxies.size());
+    // The old indices refer to the layout being replaced. Reuse their
+    // storage until the new index list is filled after the permutation.
+    m_nonPoseRenderableIndicesValid = false;
+    auto &order = m_nonPoseRenderableIndices;
+    order.resize(frame.m_proxies.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+        const auto &proxy = frame.m_proxies[i].structural;
+        keys.push_back({proxy.renderQueue, proxy.materialSortKey});
         order[i] = i;
-    std::sort(order.begin(), order.end(), [&frame](size_t lhs, size_t rhs) {
-        const auto &a = frame.m_proxies[lhs].structural;
-        const auto &b = frame.m_proxies[rhs].structural;
+    }
+    std::sort(order.begin(), order.end(), [&keys](size_t lhs, size_t rhs) {
+        const auto &a = keys[lhs];
+        const auto &b = keys[rhs];
         if (a.renderQueue != b.renderQueue)
             return a.renderQueue < b.renderQueue;
         return a.materialSortKey < b.materialSortKey;
@@ -1901,9 +1913,9 @@ void SceneRenderExtractor::EmitDrawCallsForRenderable(DrawCallResult &result, co
             // Build local slot remap for nodeGroup so material indices are contiguous
             constexpr uint32_t SLOT_REMAP_CAP = 32;
             uint32_t slotRemap[SLOT_REMAP_CAP];
-            std::memset(slotRemap, 0xFF, sizeof(slotRemap));
             uint32_t nextSlotIdx = 0;
             if (nodeGroup >= 0) {
+                std::memset(slotRemap, 0xFF, sizeof(slotRemap));
                 for (uint32_t si = 0; si < subMeshCount; ++si) {
                     const auto &s = (*subMeshesPtr)[si];
                     if (static_cast<int32_t>(s.nodeGroup) != nodeGroup)

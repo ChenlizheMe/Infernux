@@ -365,34 +365,24 @@ enum class NodeState : uint8_t
     Active
 };
 
-std::vector<NodeState> CurrentHierarchy(const Snapshot &snapshot)
+NodeState CurrentNode(const Snapshot &snapshot, const Snapshot::TransformValue &value, TransformECSStore &store,
+                      bool checkFrameCache, NodeState parentState)
 {
-    std::vector<NodeState> current(snapshot.transforms.size(), NodeState::Changed);
-    auto &store = TransformECSStore::Instance();
-    const bool checkFrameCache = store.IsFrameCacheActive() && store.HasUncommittedPoseWrites();
-    // Capture stores parents first. A changed ancestor invalidates every
-    // descendant in this one pass instead of being checked for each mesh.
-    for (size_t index = 0; index < snapshot.transforms.size(); ++index) {
-        const auto &value = snapshot.transforms[index];
-        const auto parentState = value.parent == NoNode ? NodeState::Active : current[value.parent];
-        if (parentState == NodeState::Changed || value.reference.GetComponent() != value.identity)
-            continue;
-        auto *object = value.identity->GetGameObject();
-        const auto handle = value.identity->GetECSHandle();
-        if (!object || !object->GetScene() || object->GetScene()->GetWorldId() != value.world ||
-            store.GetAuthoredPoseRevision(handle) != value.authored || store.GetLocalScale(handle) != value.scale)
-            continue;
-        if (!value.actor.IsValid() &&
-            ((checkFrameCache && store.HasFrameCachePoseWrite(handle)) ||
-             store.GetLocalPosition(handle) != value.position || store.GetLocalRotation(handle) != value.rotation))
-            continue;
-        const auto *parent = value.identity->GetParent();
-        if (parent != (value.parent == NoNode ? nullptr : snapshot.transforms[value.parent].identity))
-            continue;
-        current[index] =
-            parentState == NodeState::Active && object->IsActive() ? NodeState::Active : NodeState::Inactive;
-    }
-    return current;
+    if (parentState == NodeState::Changed || value.reference.GetComponent() != value.identity)
+        return NodeState::Changed;
+    auto *object = value.identity->GetGameObject();
+    const auto handle = value.identity->GetECSHandle();
+    if (!object || !object->GetScene() || object->GetScene()->GetWorldId() != value.world ||
+        store.GetAuthoredPoseRevision(handle) != value.authored || store.GetLocalScale(handle) != value.scale)
+        return NodeState::Changed;
+    if (!value.actor.IsValid() &&
+        ((checkFrameCache && store.HasFrameCachePoseWrite(handle)) ||
+         store.GetLocalPosition(handle) != value.position || store.GetLocalRotation(handle) != value.rotation))
+        return NodeState::Changed;
+    const auto *parent = value.identity->GetParent();
+    if (parent != (value.parent == NoNode ? nullptr : snapshot.transforms[value.parent].identity))
+        return NodeState::Changed;
+    return parentState == NodeState::Active && object->IsActive() ? NodeState::Active : NodeState::Inactive;
 }
 
 uint64_t Continuity(const Snapshot &snapshot, uint32_t bodyId)
@@ -423,6 +413,7 @@ struct PhysicsGpuRenderBindings::Impl
         }
     };
     std::unordered_map<MeshRenderer *, Entry> entries;
+    std::vector<NodeState> currentHierarchy;
     struct BodyBucket
     {
         Entry *first = nullptr;
@@ -599,9 +590,12 @@ PhysicsGpuRenderBindings::Capture(RuntimeWorld &world, uint64_t bodyIdentityRevi
     if (m_impl->published && m_impl->published->bodyIdentityRevision == bodyIdentityRevision &&
         m_impl->published->lifetime == m_impl->lifetime && m_impl->published->continuity == m_impl->continuity) {
         const auto &pub = *m_impl->published;
-        const auto validHierarchy = CurrentHierarchy(pub);
-        bool hierarchyIntact =
-            std::find(validHierarchy.begin(), validHierarchy.end(), NodeState::Changed) == validHierarchy.end();
+        // Capture only needs to know whether any author changed. Activation
+        // is checked separately against the current renderer list below.
+        const bool checkFrameCache = transforms.IsFrameCacheActive() && transforms.HasUncommittedPoseWrites();
+        bool hierarchyIntact = std::all_of(pub.transforms.begin(), pub.transforms.end(), [&](const auto &node) {
+            return CurrentNode(pub, node, transforms, checkFrameCache, NodeState::Active) != NodeState::Changed;
+        });
         if (hierarchyIntact && pub.meshRendererVersion == currentRendererVersion &&
             pub.renderContentRevision == currentContentRevision && m_impl->entries.size() == pub.renderers.size()) {
             return m_impl->published;
@@ -699,15 +693,19 @@ PhysicsGpuRenderBindings::Capture(RuntimeWorld &world, uint64_t bodyIdentityRevi
         const auto &slot = captureAncestry(object->GetTransform());
         if (!slot.isActive || !slot.hasActor)
             continue;
+        // The active renderer list already supplies a live component. Compare
+        // its registry, id and generation directly with the old owner. Publish
+        // still resolves the retained reference after the asynchronous export.
+        PhysicsTargetReference reference(renderer);
         const auto &source = renderer->GetPoseBuffer();
         if (source) {
             const auto existing = m_impl->entries.find(renderer);
             if (existing == m_impl->entries.end() || source != existing->second.source ||
-                existing->second.Renderer().reference.GetComponent() != renderer)
+                !existing->second.Renderer().reference.SameComponentIdentity(reference))
                 continue; // Explicit user/NN pose bindings have priority.
         }
         const auto transform = captureTransform(object->GetTransform());
-        snapshot->renderers.push_back({renderer, PhysicsTargetReference(renderer), transform,
+        snapshot->renderers.push_back({renderer, std::move(reference), transform,
                                        renderer->GetSubmeshIndex() >= 0 ? renderer->GetMeshPivotOffset() : glm::vec3(0),
                                        renderer->GetLocalBoundsMin(), renderer->GetLocalBoundsMax()});
     }
@@ -921,7 +919,17 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
     }
     m_impl->publishedBindings.reset();
     auto &physics = PhysicsECSStore::Instance();
-    const auto currentHierarchy = CurrentHierarchy(snapshot);
+    auto &currentHierarchy = m_impl->currentHierarchy;
+    currentHierarchy.resize(snapshot.transforms.size());
+    auto &transforms = TransformECSStore::Instance();
+    const bool checkFrameCache = transforms.IsFrameCacheActive() && transforms.HasUncommittedPoseWrites();
+    // Capture stores parents first. A changed ancestor invalidates every
+    // descendant in this one pass instead of being checked for each mesh.
+    for (size_t index = 0; index < snapshot.transforms.size(); ++index) {
+        const auto &node = snapshot.transforms[index];
+        const auto parentState = node.parent == NoNode ? NodeState::Active : currentHierarchy[node.parent];
+        currentHierarchy[index] = CurrentNode(snapshot, node, transforms, checkFrameCache, parentState);
+    }
     HierarchyComparison comparison;
     struct PendingBinding
     {
@@ -975,7 +983,7 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
         const auto currentContinuity = m_impl->continuity.find(target.bodyId);
         if (pivot != captured.pivot || renderer->GetLocalBoundsMin() != captured.boundsMin ||
             renderer->GetLocalBoundsMax() != captured.boundsMax || state == NodeState::Changed ||
-            Continuity(snapshot, target.bodyId) !=
+            target.continuity !=
                 (currentContinuity != m_impl->continuity.end() ? currentContinuity->second : 0)) {
             allPublished = false;
             continue;
