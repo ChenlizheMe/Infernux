@@ -236,6 +236,7 @@ struct PhysicsGpuRenderBindings::Snapshot
     {
         Transform *identity = nullptr;
         PhysicsTargetReference reference;
+        TransformECSStore::Handle handle;
         PhysicsActorHandle actor;
         uint32_t bodyId = UINT32_MAX;
         uint32_t parent = NoNode;
@@ -262,6 +263,7 @@ struct PhysicsGpuRenderBindings::Snapshot
     {
         MeshRenderer *identity = nullptr;
         PhysicsTargetReference reference;
+        size_t activeIndex = 0;
         uint32_t transform = NoNode;
         glm::vec3 pivot{};
         glm::vec3 boundsMin{};
@@ -279,6 +281,17 @@ struct PhysicsGpuRenderBindings::Snapshot
 namespace
 {
 using Snapshot = PhysicsGpuRenderBindings::Snapshot;
+
+// The current store or active list supplies a live component. An address can
+// be recycled, so its registry, ID and lifetime must still match. Slots are
+// lookup hints only: a renderer swap or a store migration can move a live
+// component without changing its captured identity.
+bool MatchesComponent(const PhysicsTargetReference &reference, const Component *captured, const Component *live)
+{
+    if (live && live == captured)
+        return reference.SameComponentIdentity(PhysicsTargetReference(live));
+    return reference.GetComponent() == captured;
+}
 
 bool SameSnapshot(const Snapshot &a, const Snapshot &b)
 {
@@ -368,7 +381,10 @@ enum class NodeState : uint8_t
 NodeState CurrentNode(const Snapshot &snapshot, const Snapshot::TransformValue &value, TransformECSStore &store,
                       bool checkFrameCache, NodeState parentState)
 {
-    if (parentState == NodeState::Changed || value.reference.GetComponent() != value.identity)
+    if (parentState == NodeState::Changed)
+        return NodeState::Changed;
+    const auto *owner = store.IsValid(value.handle) ? store.GetOwner(value.handle) : nullptr;
+    if (!MatchesComponent(value.reference, value.identity, owner))
         return NodeState::Changed;
     auto *object = value.identity->GetGameObject();
     const auto handle = value.identity->GetECSHandle();
@@ -620,7 +636,7 @@ PhysicsGpuRenderBindings::Capture(RuntimeWorld &world, uint64_t bodyIdentityRevi
                 const auto &r = pub.renderers[matchedRenderers];
                 const auto pivot = renderer->GetSubmeshIndex() >= 0 ? renderer->GetMeshPivotOffset() : glm::vec3(0);
                 if (r.identity != renderer || pub.transforms[r.transform].identity != object->GetTransform() ||
-                    r.reference.GetComponent() != renderer || r.pivot != pivot ||
+                    !MatchesComponent(r.reference, r.identity, renderer) || r.pivot != pivot ||
                     r.boundsMin != renderer->GetLocalBoundsMin() || r.boundsMax != renderer->GetLocalBoundsMax()) {
                     hierarchyIntact = false;
                     break;
@@ -664,6 +680,7 @@ PhysicsGpuRenderBindings::Capture(RuntimeWorld &world, uint64_t bodyIdentityRevi
             value.actor = capturedAncestry.actor;
             value.bodyId = capturedAncestry.bodyId;
             const auto handle = current->GetECSHandle();
+            value.handle = handle;
             value.position = transforms.GetLocalPosition(handle);
             value.rotation = transforms.GetLocalRotation(handle);
             value.scale = transforms.GetLocalScale(handle);
@@ -683,7 +700,8 @@ PhysicsGpuRenderBindings::Capture(RuntimeWorld &world, uint64_t bodyIdentityRevi
         }
         return parentIndex;
     };
-    for (auto *renderer : renderers) {
+    for (size_t activeIndex = 0; activeIndex < renderers.size(); ++activeIndex) {
+        auto *renderer = renderers[activeIndex];
         if (!renderer || !renderer->IsEnabled())
             continue;
         auto *object = renderer->GetGameObject();
@@ -705,7 +723,7 @@ PhysicsGpuRenderBindings::Capture(RuntimeWorld &world, uint64_t bodyIdentityRevi
                 continue; // Explicit user/NN pose bindings have priority.
         }
         const auto transform = captureTransform(object->GetTransform());
-        snapshot->renderers.push_back({renderer, std::move(reference), transform,
+        snapshot->renderers.push_back({renderer, std::move(reference), activeIndex, transform,
                                        renderer->GetSubmeshIndex() >= 0 ? renderer->GetMeshPivotOffset() : glm::vec3(0),
                                        renderer->GetLocalBoundsMin(), renderer->GetLocalBoundsMax()});
     }
@@ -945,6 +963,7 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
     size_t retainedCount = 0;
     bool hasOutputs = false;
     bool allPublished = true;
+    const auto &renderers = SceneManager::Instance().GetActiveMeshRenderers();
     // Inspect the complete automatic set before changing any endpoint. Scene
     // extraction then sees either the previous or this completed generation,
     // even when an author edited one child while its export was pending.
@@ -952,7 +971,8 @@ bool PhysicsGpuRenderBindings::Publish(const Export &work, uint64_t numericalGen
         const auto &target = prepared.targets[output];
         const auto &captured = snapshot.renderers[target.renderer];
         auto *renderer = captured.identity;
-        if (captured.reference.GetComponent() != renderer || !renderer->IsEnabled() ||
+        const auto *live = captured.activeIndex < renderers.size() ? renderers[captured.activeIndex] : nullptr;
+        if (!MatchesComponent(captured.reference, renderer, live) || !renderer->IsEnabled() ||
             renderer->RequiresCpuPoseForGeometry() || !physics.IsValid(target.actor) ||
             physics.GetActor(target.actor).bodyId != target.bodyId) {
             continue;

@@ -302,6 +302,7 @@ class _ScopedCommandDependencies:
         self._members = None
         self._imported_parts = ()
         self._world = _UICommandDependencies(invalidate, retain_geometry=retain_geometry)
+        self.world_structure = None
         self.key = None
         self.generation = 0
         self.scopes = None

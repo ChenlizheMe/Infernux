@@ -595,9 +595,13 @@ def _runtime_ui_signature(scene, canvases, width, height, texture_generation, wo
     scenes = (scene, persistent_scene) if runtime_scenes is None else runtime_scenes
     for canvas in canvases:
         canvas_elements(canvas)
+    # Immediate submissions without native layout branches (including Web)
+    # still need the Scene revision to detect changes above World controls.
+    world_structure = getattr(dependencies, "world_structure", None)
+    track_scene_structure = world_elements and world_structure is None
     membership = (
         tuple((id(world), int(getattr(world, "world_id", 0)),
-               int(getattr(world, "structure_version", 0)) if world_elements else 0,
+               int(getattr(world, "structure_version", 0)) if track_scene_structure else world_structure,
                int(getattr(world, "temporal_discontinuity_revision", 0)))
               for world in scenes if world is not None),
         tuple((id(canvas), canvas._cached_elements_version, canvas._cached_elements_revision)

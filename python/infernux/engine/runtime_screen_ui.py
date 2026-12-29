@@ -14,7 +14,7 @@ from infernux.components import InxComponent
 from infernux.ui import UICanvas, UIFrame
 from infernux.ui.enums import RenderMode, UILayoutDirection
 from infernux.ui.ui_canvas import _canvas_metrics
-from infernux.ui._layout_driver import rebuild_world
+from infernux.ui._layout_driver import rebuild_world, world_hierarchy
 from infernux.ui.ui_canvas_utils import (
     runtime_ui_scenes,
     collect_sorted_runtime_canvases,
@@ -1032,6 +1032,9 @@ class RuntimeScreenUISubmission:
         self._target_height = self.DEFAULT_CAPTURE_HEIGHT
         self._canvas_snapshot_token = None
         self._canvas_snapshot = ()
+        self._world_layout_members = ()
+        self._world_layout_roots = ()
+        self._world_structure = ()
         self._last_submission_frame = -1
         self._command_packets = UICommandPackets(_get_tex_cache())
         self._completed_view_packets = UIFrameViewCache(lambda: UICommandPackets(_get_tex_cache()))
@@ -1106,6 +1109,7 @@ class RuntimeScreenUISubmission:
 
     def retire_world(self, world):
         world = int(world)
+        self._world_layout_members = self._world_layout_roots = self._world_structure = ()
         self._completed_view_packets.retire_world(world)
         self._presentation_packets = {key: value for key, value in self._presentation_packets.items()
                                       if key[0] != world}
@@ -1196,6 +1200,8 @@ class RuntimeScreenUISubmission:
             canvases = tuple(canvas for canvas in self._canvas_snapshot
                              if canvas.enabled and canvas.game_object.active_in_hierarchy)
         world_elements = _collect_world_ui_elements(*scenes) if include_world else ()
+        if include_world and not world_elements:
+            self._world_layout_members = self._world_layout_roots = self._world_structure = ()
         if not canvases and not world_elements:
             # An empty command list has no layout, texture or material dependencies.
             # Each capture still seals it against its actual completed World.
@@ -1237,6 +1243,7 @@ class RuntimeScreenUISubmission:
         else:
             packets = self._command_packets
         texture_cache = packets.texture_cache
+        packets.dependencies.world_structure = self._world_structure if world_elements else ()
         revision = _runtime_ui_revision(
             None, canvases, width, height, texture_cache.generation,
             world_elements, None, scenes, dependencies=packets.dependencies,
@@ -1351,7 +1358,11 @@ class RuntimeScreenUISubmission:
                 _, _, scale, cw, ch = metrics
                 prepare(renderer.measure_text, cw, ch, scale)
             projections.append((canvas, size, metrics))
-        if self.__dict__.get('_world_layout_members') is not world_elements:
+        # A screen-only capture follows the World capture on each frame. It
+        # consumes no World layout and must not evict its branch observations.
+        if not world_elements:
+            return projections
+        if self._world_layout_members is not world_elements:
             by_owner = {element.game_object.id: element for element in world_elements
                         if isinstance(element, InxUIScreenComponent)}
             groups = {}
@@ -1365,6 +1376,21 @@ class RuntimeScreenUISubmission:
                     parent = parent.get_parent()
                 groups.setdefault(root, []).append(element)
             self._world_layout_roots = tuple((root, tuple(group)) for root, group in groups.items())
+            # Discovery publishes a new tuple after every Scene structural edit.
+            # Only an edit to a UI branch or its ancestors changes retained
+            # geometry. Ignored occluders can live outside those branches.
+            # A module overlay can supply controls without a native layout
+            # branch. Keep the Scene revision if it cannot be fully observed.
+            self._world_structure = None
+            if len(by_owner) == len(world_elements):
+                branches = (world_hierarchy(root) for root in groups)
+                self._world_structure = (
+                    tuple((branch, branch.poll()) for branch in branches),
+                    tuple((element.game_object, ref.persistent_id, element.world_ignored_occluder)
+                          for element in world_elements
+                          if (ref := type(element).world_ignored_occluder.get_raw(element)) is not None
+                          and ref.persistent_id),
+                )
             self._world_layout_members = world_elements
         for root, group in self._world_layout_roots:
             if root.transform._has_rect_layout or any(
