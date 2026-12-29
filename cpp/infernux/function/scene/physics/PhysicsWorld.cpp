@@ -307,6 +307,7 @@ bool PhysicsWorld::TryBeginFixed(PhysicsDomain &domain, bool synchronous)
 void PhysicsWorld::PrepareCpuFixed(PhysicsDomain &domain)
 {
     domain.lastStepInitialization = {};
+    domain.lastStepSubmission = {};
     domain.cpuParticipants.clear();
     if (!domain.participants.empty()) {
         if (!ServiceParticipantPreparation())

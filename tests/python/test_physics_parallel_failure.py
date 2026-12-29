@@ -402,6 +402,12 @@ def test_parallel_gpu_capacity_retry_preserves_cpu_and_gpu_peer(parallel_physics
     cpu_done = _fixed_timing(manager, cpu, cpu_before[0] + 1)
     assert gpu_done["physics_submit_ns"] == peer_done["physics_submit_ns"] > 0
     assert gpu_done["physics_complete_ns"] > peer_done["physics_complete_ns"]
+    assert gpu_done["physics_accepted_ns"] == peer_done["physics_accepted_ns"]
+    for result in (gpu_done, peer_done):
+        assert result["physics_submit_ns"] <= result["physics_accepted_ns"] <= result["physics_observed_ns"]
+        assert result["physics_observed_ns"] <= result["physics_complete_ns"]
+        assert 0 <= result["physics_wait_ns"] <= result["physics_complete_ns"] - result["physics_accepted_ns"]
+    assert cpu_done["physics_accepted_ns"] == cpu_done["physics_observed_ns"] == cpu_done["physics_wait_ns"] == 0
     assert gpu_done["physics_init_count"] > peer_done["physics_init_count"]
     assert 0 < gpu_done["physics_init_submit_ns"] <= gpu_done["physics_init_complete_ns"]
     assert gpu_done["physics_init_complete_ns"] <= gpu_done["physics_complete_ns"]

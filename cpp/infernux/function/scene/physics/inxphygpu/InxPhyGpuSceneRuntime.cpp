@@ -2680,6 +2680,7 @@ bool InxPhyGpuSceneRuntime::Advance(bool gpu, uint64_t token)
                                                          std::chrono::steady_clock::now().time_since_epoch())
                                                          .count());
             m_lastFixedSubmitNs = m_lastFixedCompleteNs = nowNs;
+            m_submissionTiming = {};
             m_lastFixedDeviceNs = 0;
             m_quiescentClockCatchup = true;
             auto result = CapturePublication(m_step->BodyStates()->GetLastWriteSubmission());
@@ -2817,6 +2818,8 @@ bool InxPhyGpuSceneRuntime::Submit()
             m_receipt.emplace(makeReceipt());
         throw;
     }
+    if (fixedTicks)
+        m_submissionTiming = {SteadyClockNs()};
     auto receipt = makeReceipt();
     INX_CCD_DIAG("packet_accepted kind=%u serial=%llu", unsigned(kind),
                  (unsigned long long)packet->GetSubmission().serial);
@@ -2854,6 +2857,8 @@ void InxPhyGpuSceneRuntime::Observe()
     if (m_receipt && !m_receipt->ready && m_receipt->completion.IsComplete()) {
         INX_CCD_DIAG("packet_complete kind=%u serial=%llu", unsigned(m_receipt->kind),
                      (unsigned long long)m_receipt->completion.GetSubmission().serial);
+        if (m_receipt->fixedTicks && !m_submissionTiming.observedNs)
+            m_submissionTiming.observedNs = SteadyClockNs();
         m_receipt->ready = true;
         ++m_generation;
         m_work.ReportProgress();
@@ -3561,6 +3566,11 @@ FrameWorkWaitResult InxPhyGpuSceneRuntime::WaitForSubmittedReceipt(uint64_t nano
     const bool done = m_host.Queue().WaitFor(m_receipt->completion.GetSubmission(), nanoseconds);
     const uint64_t waitEndNs = SteadyClockNs();
     const uint64_t waitNs = waitEndNs >= waitStartNs ? waitEndNs - waitStartNs : 0;
+    if (m_receipt->fixedTicks) {
+        m_submissionTiming.waitNs += waitNs;
+        if (done && !m_submissionTiming.observedNs)
+            m_submissionTiming.observedNs = waitEndNs;
+    }
     if (waitNs != 0) {
         switch (m_receipt->kind) {
         case Packet::Fixed:

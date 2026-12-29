@@ -327,7 +327,22 @@ size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication
                                       m_cachedMaterialListStructure == preStructure &&
                                       m_cachedMaterialListContent == preMeshMaterial &&
                                       m_sourceRoutingRevision == preRouting && !m_sceneSources.empty();
+    // Material preparation and a structural rebuild need the same active set.
+    // Keep allocation capacity only. The pointers never carry over to another extraction.
+    const auto gatherActive = [&] {
+        m_activeScratch.clear();
+        const auto &renderers = manager.GetActiveMeshRenderers();
+        m_activeScratch.reserve(renderers.size());
+        for (auto *renderer : renderers) {
+            if (!renderer || !renderer->IsEnabled())
+                continue;
+            auto *object = renderer->GetGameObject();
+            if (object && object->IsActiveInHierarchy())
+                m_activeScratch.push_back(renderer);
+        }
+    };
     if (!canReuseMaterialList) {
+        gatherActive();
         std::unordered_set<const InxMaterial *> prepared;
         prepared.reserve(m_cachedUniqueMaterials.size());
         m_cachedUniqueMaterials.clear();
@@ -335,12 +350,7 @@ size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication
         bool foundPrivateInlineMeshes = false;
         bool foundSkinnedRenderers = false;
         bool foundDeviceVertexStreams = false;
-        for (auto *renderer : manager.GetActiveMeshRenderers()) {
-            if (!renderer || !renderer->IsEnabled())
-                continue;
-            auto *object = renderer->GetGameObject();
-            if (!object || !object->IsActiveInHierarchy())
-                continue;
+        for (auto *renderer : m_activeScratch) {
             // Shared primitives (Cube, Sphere, ...) reference immutable engine
             // storage; every edit detaches them through a notified path. Only
             // private inline streams and skins can change without a revision.
@@ -430,6 +440,8 @@ size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication
     }
     if (const auto *primaryView = primary ? frame.FindView(primary->GetComponentID()) : nullptr)
         frame.m_primaryView = *primaryView;
+    else
+        frame.m_primaryView = {};
     m_framePoseValues.clear();
     m_lastPoseSource = nullptr;
     m_lastPoseValue.reset();
@@ -591,7 +603,9 @@ size_t SceneRenderExtractor::ExtractSourceFrame(RenderWorldSnapshot &publication
         else
             m_visibleCount = frame.m_proxies.size();
     } else {
-        CollectRenderables(frame);
+        if (canReuseMaterialList || preStructure != manager.GetMeshRendererVersion())
+            gatherActive();
+        CollectRenderables(frame, m_activeScratch);
         SortRenderables(frame);
         // A renderer can emit many submeshes. Budget the extra draws seen
         // last frame, but don't multiply one large mesh by a new population.
@@ -798,16 +812,10 @@ RenderViewData SceneRenderExtractor::CaptureCameraView(const Camera &camera)
     return view;
 }
 
-void SceneRenderExtractor::CapturePrimaryView(RenderWorldFrame &frame, Camera *camera)
-{
-    frame.m_primaryView = camera ? CaptureCameraView(*camera) : RenderViewData{};
-}
-
 void SceneRenderExtractor::CaptureViews(RenderWorldFrame &frame, Camera *primary, bool includeEditorView)
 {
     frame.m_views.clear();
     frame.m_viewIndices.clear();
-    CapturePrimaryView(frame, primary);
     Camera *editorCamera = nullptr;
 #if !defined(INFERNUX_RUNTIME_MINIMAL_HOST)
     editorCamera = SceneManager::Instance().GetEditorCameraController().GetCamera();
@@ -833,8 +841,6 @@ void SceneRenderExtractor::CaptureViews(RenderWorldFrame &frame, Camera *primary
         append(*editorCamera, true);
     if (primary && !frame.FindView(primary->GetComponentID()))
         append(*primary, primary == editorCamera);
-    if (const auto *captured = primary ? frame.FindView(primary->GetComponentID()) : nullptr)
-        frame.m_primaryView = *captured;
 }
 namespace
 {
@@ -1149,7 +1155,7 @@ void SceneRenderExtractor::CaptureMaterialPublications(RenderWorldFrame &frame, 
     m_lastMaterialPublications.swap(materials);
     m_parameterPublications.swap(parameters);
 }
-void SceneRenderExtractor::CollectRenderables(RenderWorldFrame &frame)
+void SceneRenderExtractor::CollectRenderables(RenderWorldFrame &frame, const std::vector<MeshRenderer *> &active)
 {
     std::unordered_map<RenderDrawIdentity, std::shared_ptr<rhi::ComputeBuffer>, RenderDrawIdentityHash> vertexValues;
     if (m_hasDeviceVertexStreams) {
@@ -1173,34 +1179,17 @@ void SceneRenderExtractor::CollectRenderables(RenderWorldFrame &frame)
     if (!activeScene)
         return;
 
-    // Use the MeshRenderer registry — O(N) over active renderers only,
-    // no GetAllObjects() tree walk, no dynamic_cast, no vector allocation.
-    const auto &meshRenderers = SceneManager::Instance().GetActiveMeshRenderers();
-
-    frame.m_proxies.reserve(meshRenderers.size());
-    m_sceneSources.reserve(meshRenderers.size());
-
-    // Pose readback and extraction consume the same active set. In particular,
-    // avoid walking the parent chain of every mesh twice during a rebuild.
-    const bool preparePoses =
-        activeScene->GetPhysicsBackend() == PhysicsBackend::GPU && SceneManager::Instance().IsPlaying();
-    std::vector<Transform *> cpuPoseTransforms;
-    std::vector<MeshRenderer *> active;
-    active.reserve(meshRenderers.size());
-    if (preparePoses)
-        cpuPoseTransforms.reserve(meshRenderers.size());
-    for (MeshRenderer *renderer : meshRenderers) {
-        if (!renderer || !renderer->IsEnabled())
-            continue;
-        auto *obj = renderer->GetGameObject();
-        if (!obj || !obj->IsActiveInHierarchy())
-            continue;
-        active.push_back(renderer);
-        if (preparePoses && (!renderer->GetPoseBuffer() || renderer->RequiresCpuPoseForGeometry()))
-            cpuPoseTransforms.push_back(obj->GetTransform());
+    frame.m_proxies.reserve(active.size());
+    m_sceneSources.reserve(active.size());
+    if (activeScene->GetPhysicsBackend() == PhysicsBackend::GPU && SceneManager::Instance().IsPlaying()) {
+        m_cpuPoseScratch.clear();
+        m_cpuPoseScratch.reserve(active.size());
+        for (auto *renderer : active) {
+            if (!renderer->GetPoseBuffer() || renderer->RequiresCpuPoseForGeometry())
+                m_cpuPoseScratch.push_back(renderer->GetGameObject()->GetTransform());
+        }
+        PhysicsWorld::Instance().PrepareCpuPoseReads(m_cpuPoseScratch, true);
     }
-    if (preparePoses)
-        PhysicsWorld::Instance().PrepareCpuPoseReads(cpuPoseTransforms, true);
 
     for (MeshRenderer *renderer : active) {
         auto *obj = renderer->GetGameObject();

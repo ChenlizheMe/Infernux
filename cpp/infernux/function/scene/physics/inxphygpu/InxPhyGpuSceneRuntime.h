@@ -462,6 +462,10 @@ class InxPhyGpuSceneRuntime final
     {
         return m_lastFixedDeviceNs;
     }
+    [[nodiscard]] const PhysicsSubmissionTiming &SubmissionTiming() const noexcept
+    {
+        return m_submissionTiming;
+    }
     [[nodiscard]] const PhysicsInitializationTiming &InitializationTiming() const noexcept
     {
         return m_initializationTiming;
@@ -765,6 +769,7 @@ class InxPhyGpuSceneRuntime final
     uint64_t m_lastFixedCompleteNs = 0;
     uint64_t m_lastFixedDeviceNs = 0;
     PhysicsInitializationTiming m_initializationTiming;
+    PhysicsSubmissionTiming m_submissionTiming;
     Packet m_packetKind = Packet::Initialize;
     bool m_retiring = false;
     bool m_projectStepFailed = false;

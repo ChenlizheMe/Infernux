@@ -71,11 +71,10 @@ class SceneRenderExtractor final
         std::shared_ptr<rhi::ComputeBuffer> vertexPublication;
     };
 
-    void CollectRenderables(RenderWorldFrame &frame);
+    void CollectRenderables(RenderWorldFrame &frame, const std::vector<MeshRenderer *> &active);
     RenderPoseBinding CaptureDevicePose(const MeshRenderer &renderer);
     void CaptureDevicePoseInto(const MeshRenderer &renderer, RenderPoseBinding &out);
     void CaptureCachedDevicePoseInto(const SceneRenderSource &source, RenderPoseBinding &out);
-    void CapturePrimaryView(RenderWorldFrame &frame, Camera *camera);
     void CaptureViews(RenderWorldFrame &frame, Camera *primary, bool includeEditorView);
     bool CaptureMeshPublications(RenderWorldFrame &frame);
     void RefreshMaterialPublications(RenderWorldFrame &frame);
@@ -110,6 +109,8 @@ class SceneRenderExtractor final
     uint64_t m_observedMeshBufferDirtyRevision = 0;
     std::vector<size_t> m_nonPoseRenderableIndices;
     std::vector<std::shared_ptr<InxMaterial>> m_cachedUniqueMaterials;
+    std::vector<MeshRenderer *> m_activeScratch;
+    std::vector<Transform *> m_cpuPoseScratch;
     std::vector<std::string> m_observedMaterialKeys;
     std::unordered_set<std::string> m_observedMaterialAssets;
     uint64_t m_cachedMaterialListStructure = 0;

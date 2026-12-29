@@ -79,6 +79,7 @@ class RuntimeWorld final
         uint64_t physicsCompleteNs = 0;
         uint64_t physicsDeviceNs = 0;
         PhysicsInitializationTiming physicsInitialization;
+        PhysicsSubmissionTiming physicsSubmission;
         uint64_t publishedNs = 0;
         uint64_t snapshotPublishedNs = 0;
         uint64_t presentAcceptedNs = 0;

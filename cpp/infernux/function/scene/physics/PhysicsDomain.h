@@ -168,6 +168,7 @@ struct PhysicsDomain final
     uint64_t stepEpoch = 0, stepIndex = 0;
     uint64_t lastStepSubmitNs = 0, lastStepCompleteNs = 0, lastStepDeviceNs = 0;
     PhysicsInitializationTiming lastStepInitialization;
+    PhysicsSubmissionTiming lastStepSubmission;
     bool flushingAuthoring = false, synchronousRead = false;
     std::atomic<uint64_t> queryGeneration{1};
     struct CachedMotionState

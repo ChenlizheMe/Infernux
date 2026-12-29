@@ -60,6 +60,24 @@ def test_scene_camera_queries_retire_removed_proxy_and_keep_survivor(scene, dest
     assert not removed.is_valid
 
 
+def test_camera_candidates_follow_parent_toggles_and_pending_membership_edits(scene):
+    parent = scene.create_game_object("Camera rig")
+    child = scene.create_game_object("View")
+    child.set_parent(parent, False)
+    assert scene.active_game_cameras == []
+    camera = child.add_component(inx.Camera)
+    parent.active = False
+    assert scene.active_game_cameras == []
+    parent.active = True
+    assert scene.active_game_cameras == [camera]
+    assert scene.effective_game_camera is camera
+    assert child.remove_component(camera)
+    parent.active = False
+    parent.active = True
+    assert scene.active_game_cameras == []
+    assert scene.effective_game_camera is None
+
+
 def test_empty_scene_camera_queries_have_no_proxy(scene):
     assert scene.main_camera is None
     assert scene.effective_game_camera is None

@@ -852,6 +852,7 @@ void PhysicsDomain::BeginInxPhyGpuFixed(ContactStreamIdentity identity, PhysicsF
     nativeFixedAdmission->initialImpactScale = gpuCapacityScale.ccdImpacts;
     lastStepSubmitNs = lastStepCompleteNs = lastStepDeviceNs = 0;
     lastStepInitialization = {};
+    lastStepSubmission = {};
     physics.m_pendingGpuFixed.push_back(this);
     gpuTargetAuthors.reset();
     AcceptGpuJointEdits();
@@ -1219,6 +1220,7 @@ bool PhysicsDomain::PublishInxPhyGpuFixed()
         if (lastStepSubmitNs == 0)
             lastStepSubmitNs = runtime->LastFixedSubmitNs();
         lastStepCompleteNs = runtime->LastFixedCompleteNs();
+        lastStepSubmission.Append(runtime->SubmissionTiming());
         lastStepDeviceNs += runtime->LastFixedDeviceNs();
     }
 

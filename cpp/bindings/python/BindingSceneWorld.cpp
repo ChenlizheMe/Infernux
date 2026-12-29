@@ -1083,6 +1083,9 @@ void BindSceneManager(py::module_ &m)
                     row["fixed_update_start_ns"] = s.fixedUpdateStartNs;
                     row["fixed_update_end_ns"] = s.fixedUpdateEndNs;
                     row["physics_submit_ns"] = s.physicsSubmitNs;
+                    row["physics_accepted_ns"] = s.physicsSubmission.acceptedNs;
+                    row["physics_observed_ns"] = s.physicsSubmission.observedNs;
+                    row["physics_wait_ns"] = s.physicsSubmission.waitNs;
                     row["physics_complete_ns"] = s.physicsCompleteNs;
                     row["physics_device_ns"] = s.physicsDeviceNs;
                     const auto &init = s.physicsInitialization;
