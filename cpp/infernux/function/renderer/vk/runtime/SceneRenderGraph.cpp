@@ -2019,8 +2019,8 @@ void SceneRenderGraph::EnsureGraphBuilt()
             auto candidate = BuildWorldUIDepthReplay(m_pythonGraphDesc,
                                                      m_cameraClearFlags == CameraClearFlags::DontClear, pass.name);
             if (!candidate) {
-                INXLOG_ERROR("Selective World UI occlusion cannot replay the scene depth before pass '",
-                             pass.name, "'. Expected cleared Forward or GBuffer depth without camera depth preservation");
+                INXLOG_ERROR("Selective World UI occlusion cannot replay the scene depth before pass '", pass.name,
+                             "'. Expected cleared Forward or GBuffer depth without camera depth preservation");
                 RejectWorldUIDepth(pass);
                 return;
             }
@@ -2035,7 +2035,7 @@ void SceneRenderGraph::EnsureGraphBuilt()
                     continue;
                 const auto &material = m_backend->vkCore->GetDrawMaterial(draw);
                 if (!material || !SceneDrawMatchesSource(material->GetRenderQueue(), material->GetPassTag(),
-                                                        opaque.queueMin, opaque.queueMax, opaque.passTag, false))
+                                                         opaque.queueMin, opaque.queueMax, opaque.passTag, false))
                     continue;
                 const auto &state = material->GetRenderState();
                 if (!state.depthWriteEnable)

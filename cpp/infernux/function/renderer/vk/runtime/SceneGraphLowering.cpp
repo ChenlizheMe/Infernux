@@ -765,7 +765,8 @@ bool SceneRenderGraph::BackendState::LoweringSession::ImportFrameAndComputeBuffe
         auto source = BuildWorldUIDepthReplay(owner.m_pythonGraphDesc,
                                               owner.m_cameraClearFlags == CameraClearFlags::DontClear, candidate.name);
         if (!source) {
-            INXLOG_ERROR("Selective World UI occlusion cannot replay the scene depth before pass '", candidate.name, "'");
+            INXLOG_ERROR("Selective World UI occlusion cannot replay the scene depth before pass '", candidate.name,
+                         "'");
             owner.RejectWorldUIDepth(candidate);
             return false;
         }
