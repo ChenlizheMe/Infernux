@@ -588,6 +588,11 @@ def get_python_attachment_blockers(game_object, component_type: type) -> tuple[s
         blockers.append("intrinsic components cannot be attached")
     if not registration.user_addable:
         blockers.append("component is not user-addable")
+    scene_owner = getattr(component_type, "_scene_singleton_owner", None)
+    if scene_owner is not None:
+        owner = scene_owner(game_object.scene)
+        if owner is not None:
+            blockers.append(f"only one instance is allowed per Scene (on '{owner.game_object.name}')")
     existing = tuple(game_object.get_py_components() or ())
     if not registration.allow_multiple and any(
         _component_instance_matches_type(component, component_type)

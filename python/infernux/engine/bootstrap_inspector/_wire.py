@@ -1299,7 +1299,6 @@ def _wire_add_remove_and_drop(ctx):
         insert_after=False,
         insert_at_start=False,
     ):
-        del script_path
         del insert_after
         obj = _selected_object()
         if obj is None or not str(type_name_or_path or "").strip():
@@ -1314,6 +1313,9 @@ def _wire_add_remove_and_drop(ctx):
             return False
         if is_native:
             return not tuple(obj.get_add_component_blockers(type_name_or_path))
+        if not script_path and type_name_or_path == "RenderStack":
+            from infernux.renderstack import RenderStack
+            return RenderStack._scene_singleton_owner(obj.scene) is None
         return True
 
     actions = ctx.bs._inspector_component_actions

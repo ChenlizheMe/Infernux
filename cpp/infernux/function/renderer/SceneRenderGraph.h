@@ -538,7 +538,7 @@ class SceneRenderGraph : public NativeLifetimeOwner
 
     [[nodiscard]] bool HasRejectedOutput() const noexcept
     {
-        return m_rejectedGraphSourceRevision.has_value() || HasRejectedWorldRayMaterials();
+        return m_rejectedGraphSourceRevision || m_rejectedWorldUIDepth || HasRejectedWorldRayMaterials();
     }
 
     void ClearCachedFrameState();
@@ -615,6 +615,9 @@ class SceneRenderGraph : public NativeLifetimeOwner
     friend struct SceneRenderGraphBackendAccess;
 
     [[nodiscard]] bool HasPendingResultInputs(bool forStep = false) const;
+    void RejectWorldUIDepth(const GraphPassDesc &pass, const DrawCall *draw = nullptr);
+    [[nodiscard]] bool WorldUIDepthStillRejected() const;
+
     struct PendingParticleViewDiagnostic
     {
         uint64_t requestId = 0;
@@ -710,6 +713,16 @@ class SceneRenderGraph : public NativeLifetimeOwner
 
     bool m_needsRebuild = true;
     uint64_t m_worldUIDepthRunSignature = 0;
+    struct RejectedWorldUIDepth
+    {
+        uint32_t layerMask;
+        bool preservesDepth;
+        std::optional<size_t> drawIndex;
+        std::weak_ptr<InxMaterial> material;
+        uint64_t materialRevision = 0;
+        uint64_t pipelineGeneration = 0;
+    };
+    std::optional<RejectedWorldUIDepth> m_rejectedWorldUIDepth;
     bool m_needsCompile = true;
     bool m_graphWorkReadsPending = false;
     bool m_graphBuilt = false;

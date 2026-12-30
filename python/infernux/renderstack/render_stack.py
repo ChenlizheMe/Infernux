@@ -80,7 +80,7 @@ class RenderStack(PipelineReloadMixin, InxComponent):
     """Scene-level rendering configuration component.
 
     Manages the active RenderPipeline and its reusable EffectStage assets for
-    the current scene. At most one RenderStack can be active at a time.
+    the current scene. A disabled stack still owns its scene's configuration.
 
     Attributes:
         pipeline_class_name: Selected pipeline display name.
@@ -94,9 +94,8 @@ class RenderStack(PipelineReloadMixin, InxComponent):
     # Keep this separate from InxComponent._active_instances, whose values are
     # lists keyed by GameObject ID. A World ID may legally equal an object ID.
     _scene_instances: Dict[int, "RenderStack"] = {}
-    # Every stack bound to a native component, including dormant ones. Scene
-    # lookups use it to prove that no candidate exists without walking every
-    # GameObject after each structural change.
+    # Include disabled owners and retained transaction worlds. A scene swap
+    # may keep the previous document alive until the new one commits.
     _bound_instances = weakref.WeakSet()
 
     @staticmethod
@@ -129,31 +128,38 @@ class RenderStack(PipelineReloadMixin, InxComponent):
         return inst
 
     def _bind_native_component(self, cpp_component, game_object=None):
+        if cpp_component is not None and game_object is not None:
+            existing = RenderStack._scene_singleton_owner(game_object.scene)
+            # Hot reload replaces the mirror on the same GameObject. Native
+            # disallow_multiple already rules out a second slot on that owner.
+            if existing is not None and existing is not self and existing.game_object is not game_object:
+                raise ValueError(f"Scene already has a RenderStack on '{existing.game_object.name}'")
         super()._bind_native_component(cpp_component, game_object)
-        if cpp_component is not None:
-            RenderStack._bound_instances.add(self)
 
     def _set_game_object(self, game_object):
         super()._set_game_object(game_object)
         if game_object is not None:
             RenderStack._bound_instances.add(self)
+        else:
+            RenderStack._bound_instances.discard(self)
+
+    @staticmethod
+    def _scene_singleton_owner(scene) -> Optional["RenderStack"]:
+        """Return the attached configuration, regardless of activation."""
+        for stack in RenderStack._bound_instances:
+            if stack._native_scene is not scene:
+                continue
+            owner = stack._try_get_game_object()
+            # Retained objects may have the same IDs as the published graph.
+            if owner is not None and scene.find_by_id(owner.id) is owner:
+                return stack
+        return None
 
     @classmethod
     def has_bound_candidate(cls, scene, *, exclude: Optional["RenderStack"] = None) -> bool:
-        """Return whether any bound stack other than *exclude* can own *scene*.
-
-        The bound set is a superset of every stack reachable through the
-        scene graph, so ``False`` proves that a full scene scan would find
-        nothing.
-        """
-        for stack in tuple(RenderStack._bound_instances):
-            if (
-                stack is not exclude
-                and isinstance(stack, cls)
-                and cls._is_effectively_active(stack, scene=scene)
-            ):
-                return True
-        return False
+        """Return whether the scene's configured stack is active."""
+        stack = cls._scene_singleton_owner(scene)
+        return stack is not exclude and cls._is_effectively_active(stack, scene=scene)
 
     @classmethod
     def clear_active_instance(cls, scene=None) -> None:
@@ -185,27 +191,16 @@ class RenderStack(PipelineReloadMixin, InxComponent):
                 scene = _NativeSceneManager.instance().get_active_scene()
             except Exception:
                 return None
-        if scene is None or not hasattr(scene, "get_all_objects"):
+        if scene is None:
             return None
         key = cls._scene_key(scene)
         cls._scene_instances.pop(key, None)
-        if not cls.has_bound_candidate(scene, exclude=exclude):
+        stack = cls._scene_singleton_owner(scene)
+        if stack is exclude or not cls._is_effectively_active(stack, scene=scene):
             return None
-        get_py_objects = getattr(scene, "_get_py_component_objects", None)
-        candidates = get_py_objects() if callable(get_py_objects) else (scene.get_all_objects() or ())
-        for obj in candidates:
-            if not obj.is_active_in_hierarchy():
-                continue
-            for component in obj.get_py_components() or ():
-                if (
-                    isinstance(component, cls)
-                    and component is not exclude
-                    and cls._is_effectively_active(component, scene=scene)
-                ):
-                    cls.activate_instance(component, scene)
-                    component.invalidate_graph()
-                    return component
-        return None
+        cls.activate_instance(stack, scene)
+        stack.invalidate_graph()
+        return stack
 
     @classmethod
     def _is_effectively_active(
@@ -277,12 +272,7 @@ class RenderStack(PipelineReloadMixin, InxComponent):
     # ==================================================================
 
     def awake(self) -> None:
-        """Initialize the component.
-
-        Multiple RenderStacks may exist in a scene, but only one can be active
-        at a time. Activation is managed through ``on_enable`` and
-        ``on_disable``.
-        """
+        """Initialize the scene's rendering configuration."""
         # Initialize runtime fields while preserving values restored by
         # on_after_deserialize().
         if self._pipeline_param_store is None:
@@ -293,23 +283,13 @@ class RenderStack(PipelineReloadMixin, InxComponent):
         self._register_pipeline_catalog_reload()
         self._sync_pipeline_catalog()
 
-        # If no active instance (or existing one is stale), self-promote
-        # provided this component is enabled.
         scene = getattr(self.game_object, "scene", None)
         self._owning_scene = scene
-        existing = RenderStack.instance(scene)
-        if existing is not None and existing is not self:
-            if RenderStack._is_effectively_active(existing):
-                # Another valid RenderStack is active; stay dormant.
-                # on_enable() will take over when this one is enabled.
-                return
-            # Stale — evict it
-            RenderStack.clear_active_instance(scene)
         if RenderStack._is_effectively_active(self):
             RenderStack.activate_instance(self, scene)
 
     def on_destroy(self) -> None:
-        """Dispose pipeline resources and promote another active stack if needed."""
+        """Release scene ownership and dispose pipeline resources."""
         self._observe_effect_slots(())
         self._unregister_pipeline_catalog_reload()
         self._unregister_pipeline_reload()
@@ -317,8 +297,7 @@ class RenderStack(PipelineReloadMixin, InxComponent):
         RenderStack._bound_instances.discard(self)
         scene = self._owning_scene
         key = RenderStack._scene_key(scene)
-        was_active = RenderStack._scene_instances.get(key) is self
-        if was_active:
+        if RenderStack._scene_instances.get(key) is self:
             RenderStack.clear_active_instance(scene)
         if self._pipeline is not None and hasattr(self._pipeline, "dispose"):
             self._pipeline.dispose()
@@ -328,8 +307,6 @@ class RenderStack(PipelineReloadMixin, InxComponent):
         self._active_graph_state = None
         self._topology_probe_error = ""
         self._resource_bus = None
-        if was_active:
-            self._promote_next_stack()
         self._owning_scene = None
 
     def on_enable(self) -> None:
@@ -358,25 +335,11 @@ class RenderStack(PipelineReloadMixin, InxComponent):
             self.invalidate_graph()
 
     def on_disable(self) -> None:
-        """Release active ownership and promote another enabled RenderStack."""
+        """Stop rendering without releasing the scene's configuration slot."""
         scene = self._owning_scene or getattr(self.game_object, "scene", None)
         if RenderStack._scene_instances.get(RenderStack._scene_key(scene)) is self:
             RenderStack.clear_active_instance(scene)
-            self._promote_next_stack()
         self.invalidate_graph()
-
-    # ------------------------------------------------------------------
-    # Singleton promotion
-    # ------------------------------------------------------------------
-
-    def _promote_next_stack(self) -> None:
-        """Scan the scene for another enabled RenderStack and promote it."""
-        try:
-            scene = self._owning_scene
-        except Exception as _exc:
-            Debug.log(f"[Suppressed] {type(_exc).__name__}: {_exc}")
-            return
-        RenderStack.refresh_active_instance(scene, exclude=self)
 
     # ------------------------------------------------------------------
     # Serialization hooks

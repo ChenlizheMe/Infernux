@@ -320,6 +320,7 @@ def _iter_prepare_python_component_records(
     allow_missing_scripts: bool = True,
     only_component_ids: set[int] | None = None,
     validate_only: bool = False,
+    preserve_document_ids: bool = True,
 ) -> Generator[None, None, PreparedPythonComponentGraph]:
     pending_types: set[tuple[int, str]] = set()
     lazy_native_constraints = isinstance(native_types, _SnapshotNativeTypes)
@@ -381,13 +382,33 @@ def _iter_prepare_python_component_records(
 
     from infernux.components.registry import component_constraint_type_id, get_component_constraints
 
-    def validate_constraints(component_type, object_id, type_guid, type_name):
+    # Validate the incoming document independently of the still-live Scene
+    # that it may replace. Subclasses share their scene owner's lookup.
+    scene_owners = {}
+
+    def validate_constraints(component_type, object_id, type_guid, type_name, document_path):
         registration = get_component_constraints(component_type)
         if (object_id is not None and not registration.allow_multiple
                 and component_type_counts[(object_id, type_guid)] != 1):
             raise PythonComponentRestoreError(
                 f"Python component '{type_name}' disallows multiple instances on one GameObject"
             )
+        owner_lookup = getattr(component_type, "_scene_singleton_owner", None)
+        if owner_lookup is not None:
+            # Clones and prefab instances receive fresh IDs. An in-place
+            # replacement may rebind the slot on its original owner.
+            if reference_scene is not None:
+                existing = owner_lookup(reference_scene)
+                if existing is not None and (not preserve_document_ids or existing.game_object.id != object_id):
+                    raise PythonComponentRestoreError(
+                        f"Scene already has a {type_name} on '{existing.game_object.name}'"
+                    )
+            if owner_lookup in scene_owners:
+                raise PythonComponentRestoreError(
+                    f"Only one {type_name} is allowed per Scene; "
+                    f"found {scene_owners[owner_lookup]} and {document_path}"
+                )
+            scene_owners[owner_lookup] = document_path
         for required_type in registration.required_types:
             required_token = component_constraint_type_id(required_type)
             if not required_token:
@@ -427,7 +448,7 @@ def _iter_prepare_python_component_records(
 
                 component_type = get_type_by_identity(type_name, script_guid, type_guid)
                 if component_type is not None:
-                    validate_constraints(component_type, object_id, type_guid, type_name)
+                    validate_constraints(component_type, object_id, type_guid, type_name, document_path)
                     for name, meta in get_serialized_fields(component_type).items():
                         if name in fields:
                             VALUE_CODECS.validate(fields[name], meta, f"{document_path}.data.{name}")
@@ -505,7 +526,7 @@ def _iter_prepare_python_component_records(
                 live_fields = fields
             if not is_broken:
                 try:
-                    validate_constraints(instance_type, object_id, type_guid, type_name)
+                    validate_constraints(instance_type, object_id, type_guid, type_name, document_path)
                 except Exception:
                     instance._call_on_destroy()
                     raise
@@ -691,6 +712,7 @@ def preflight_game_object_python_components(
             prefer_loaded_types=prefer_loaded_types,
             reference_scene=reference_scene,
             only_component_ids=only_component_ids,
+            preserve_document_ids=preserve_document_ids,
         )
     if not preserve_document_ids:
         for component in prepared.components:

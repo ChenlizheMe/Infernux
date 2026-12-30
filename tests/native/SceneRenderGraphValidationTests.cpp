@@ -817,6 +817,34 @@ void CheckWorldUIDepthReplay()
     invalid.passes.back().writeDepth = "other_depth";
     assert(!BuildWorldUIDepthReplay(invalid, false, "LateLabels"));
 
+    auto deferred = graph;
+    auto &geometry = deferred.passes.front().commands.front();
+    geometry.shaderTarget = ShaderCompileTarget::GBuffer;
+    geometry.materialFilter = GraphMaterialFilter::DeferredCompatible;
+    auto fallback = opaque;
+    fallback.name = "Remaining materials";
+    fallback.clearDepth = false;
+    fallback.commands.front().materialFilter = GraphMaterialFilter::DeferredUnsupported;
+    fallback.commands.front().shaderTarget = ShaderCompileTarget::ForwardPlus;
+    deferred.passes.insert(deferred.passes.end() - 1, fallback);
+    const auto beforeFallback = BuildWorldUIDepthReplay(deferred, false, "_WorldUI");
+    assert(beforeFallback && beforeFallback->CombinedFilter() == GraphMaterialFilter::DeferredCompatible);
+    const auto afterFallback = BuildWorldUIDepthReplay(deferred, false, "LateLabels");
+    assert(afterFallback && afterFallback->CombinedFilter() == GraphMaterialFilter::All);
+    assert(afterFallback->fallbackPassName == fallback.name);
+    assert(!BuildWorldUIDepthReplay(deferred, true, "LateLabels"));
+    invalid = deferred;
+    invalid.passes[2].clearDepth = true;
+    assert(!BuildWorldUIDepthReplay(invalid, false, "LateLabels"));
+    invalid = deferred;
+    invalid.passes[2].commands.front().queueMax++;
+    assert(!BuildWorldUIDepthReplay(invalid, false, "LateLabels"));
+    invalid = deferred;
+    invalid.passes[2].commands.front().materialFilter = GraphMaterialFilter::All;
+    assert(!BuildWorldUIDepthReplay(invalid, false, "LateLabels"));
+    deferred.passes.insert(deferred.passes.end() - 1, fallback);
+    assert(!BuildWorldUIDepthReplay(deferred, false, "LateLabels"));
+
     // Replacing a graph must not invalidate its compiled replay parameters.
     graph = {};
     assert(replay->passName == "OpaquePass");

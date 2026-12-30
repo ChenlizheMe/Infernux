@@ -137,6 +137,10 @@ class HierarchyCreationService:
             scene = SceneManager.instance().get_active_scene()
             if scene is None:
                 return False
+            if normalized == "rendering.render_stack":
+                from infernux.renderstack import RenderStack
+                if RenderStack._scene_singleton_owner(scene) is not None:
+                    return False
             resolved_parent = int(parent_id or 0)
             return not resolved_parent or scene.find_by_id(resolved_parent) is not None
         except (RuntimeError, TypeError, ValueError):
@@ -368,6 +372,9 @@ class HierarchyCreationService:
             return obj
         if kind == "rendering.render_stack":
             from infernux.renderstack import RenderStack as RenderStackCls
+            existing = RenderStackCls._scene_singleton_owner(scene)
+            if existing is not None:
+                raise ValueError(f"Scene already has a RenderStack on '{existing.game_object.name}'")
             obj = scene.create_game_object("RenderStack")
             if obj and obj.add_py_component(RenderStackCls()) is None:
                 scene.destroy_game_object(obj)

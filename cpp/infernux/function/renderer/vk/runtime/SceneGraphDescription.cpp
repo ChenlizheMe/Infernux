@@ -109,6 +109,7 @@ bool SceneRenderGraph::ApplyPythonGraph(const RenderGraphDescription &desc)
         return rejectGraph(std::move(normalizedDesc));
     if (topologyChanged || callbackContractChanged ||
         (desc.sourceRevision != 0 && desc.sourceRevision != m_pythonGraphSourceRevision)) {
+        m_rejectedWorldUIDepth.reset();
         m_graphResults.Reset("render graph definition changed");
     }
     if (!topologyChanged && !callbackContractChanged) {
