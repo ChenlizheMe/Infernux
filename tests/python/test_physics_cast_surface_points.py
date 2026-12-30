@@ -9,6 +9,37 @@ from infernux.lib import Physics as NativePhysics
 from infernux.physics import Physics
 
 
+def test_sweep_box_slides_on_floor_and_reaches_first_blocking_surface(scene):
+    floor = scene.create_game_object("Floor")
+    floor.transform.position = Vector3(0, -.5, 0)
+    ground = floor.add_component("BoxCollider")
+    ground.size = Vector3(14, 1, 16)
+    owner = scene.create_game_object("Sliding box")
+    owner.transform.position = Vector3(-2, .5, -3.5)
+    box = owner.add_component("BoxCollider")
+    NativePhysics.sync_transforms()
+
+    def sweep(dx, dy, dz):
+        return NativePhysics.sweep_box(box, owner.transform.position, owner.transform.rotation, Vector3(dx, dy, dz))
+
+    assert sweep(.02, 0, -.04) is None
+    assert sweep(.02, .01, -.04) is None
+    hit = sweep(.02, -.01, -.04)
+    assert hit.collider.component_id == ground.component_id
+    assert hit.distance == pytest.approx(0, abs=1e-5)
+    assert hit.normal.y == pytest.approx(1, abs=1e-4)
+
+    wall = scene.create_game_object("Wall")
+    wall.transform.position = Vector3(-.5, 1, -3.5)
+    obstacle = wall.add_component("BoxCollider")
+    obstacle.size = Vector3(1, 2, 6)
+    NativePhysics.sync_transforms()
+    hit = sweep(1, 0, -2)
+    assert hit.collider.component_id == obstacle.component_id
+    assert hit.distance == pytest.approx(math.sqrt(5) / 2, abs=2e-4)
+    assert hit.normal.x == pytest.approx(-1, abs=1e-4)
+
+
 @pytest.mark.parametrize('cast,target,angle,position', [
     ('ray', 'box', 0, (0, 0, 0)), ('sphere', 'box', .61, (30, -10, 25)),
     ('box', 'box', 0, (30, -10, 25)), ('capsule', 'box', .61, (0, 0, 0)),
