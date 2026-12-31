@@ -159,6 +159,7 @@ class MeshSplit
         double area = 0.;
         std::vector<size_t> holes;
         bool hole = false;
+        bool counterclockwise = false;
     };
 
     bool Close(const double *normal, const double *basis)
@@ -290,6 +291,7 @@ class MeshSplit
                 const auto &a = ring.uv[i], &b = ring.uv[next];
                 ring.area += (a[0] - origin[0]) * (b[1] - origin[1]) - (a[1] - origin[1]) * (b[0] - origin[0]);
             }
+            ring.counterclockwise = ring.area > 0.;
             if (!forward)
                 ring.area = -ring.area;
             mixed |= (ring.area < 0.) != (rings.front().area < 0.);
@@ -320,9 +322,48 @@ class MeshSplit
         return true;
     }
 
-    bool CapWithHoles(const Ring &outer, const std::vector<Ring> &rings, const double *normal)
+    static double Turn(const UV &a, const UV &b, const UV &c)
     {
-        const auto start = m_count + int32_t(m_new.size());
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    }
+
+    // A lathed or extruded tube often has matching samples around both
+    // contours. Try an O(n) strip. Equal counts alone do not prove that the
+    // rings correspond: reject a folded or degenerate strip at any edge.
+    static bool TryStrip(const Ring &outer, const Ring &hole, std::vector<int32_t> &indices)
+    {
+        const auto n = int32_t(outer.points.size());
+        if (hole.points.size() != outer.points.size())
+            return false;
+        int32_t a = 0, c = 0;
+        double nearest = std::numeric_limits<double>::infinity();
+        for (int32_t j = 0; j < n; ++j) {
+            const double x = outer.uv[0][0] - hole.uv[j][0], y = outer.uv[0][1] - hole.uv[j][1];
+            if (x * x + y * y < nearest) {
+                c = j;
+                nearest = x * x + y * y;
+            }
+        }
+        const int32_t stepA = outer.counterclockwise ? 1 : n - 1;
+        const int32_t stepB = hole.counterclockwise ? 1 : n - 1;
+        indices.reserve(size_t(n) * 6);
+        for (int32_t j = 0; j < n; ++j) {
+            const auto b = (a + stepA) % n, d = (c + stepB) % n;
+            if (Turn(outer.uv[a], outer.uv[b], hole.uv[d]) > 0. && Turn(outer.uv[a], hole.uv[d], hole.uv[c]) > 0.)
+                indices.insert(indices.end(), {a, b, n + d, a, n + d, n + c});
+            else if (Turn(outer.uv[a], outer.uv[b], hole.uv[c]) > 0. && Turn(outer.uv[b], hole.uv[d], hole.uv[c]) > 0.)
+                indices.insert(indices.end(), {a, b, n + c, b, n + d, n + c});
+            else
+                return false;
+            a = b;
+            c = d;
+        }
+        return true;
+    }
+
+    static bool TriangulateRims(const Ring &outer, const std::vector<Ring> &rings, size_t countRim,
+                                std::vector<int32_t> &indices)
+    {
         std::vector<std::vector<UV>> polygon;
         // Ear clipping can discard collinear intersections (e.g. a cut through
         // a quad diagonal). Tessellate the corners and split those boundary
@@ -330,13 +371,9 @@ class MeshSplit
         struct Rim
         {
             int32_t next, end;
-            UV uv; // Validate the same projection, independent of float texture coordinates.
         };
         std::vector<Rim> rim;
         std::vector<int32_t> corners;
-        size_t countRim = outer.points.size();
-        for (auto hole : outer.holes)
-            countRim += rings[hole].points.size();
         polygon.reserve(1 + outer.holes.size());
         rim.reserve(countRim);
         corners.reserve(countRim);
@@ -347,11 +384,8 @@ class MeshSplit
             const auto n = int32_t(ring.points.size());
             contour.reserve(ring.points.size());
             for (int32_t i = 0; i < n; ++i) {
-                const auto &p = m_points[ring.points[i]].position;
                 const auto &uv = ring.uv[i];
-                m_new.push_back({float(p[0]), float(p[1]), float(p[2]), float(normal[0]), float(normal[1]),
-                                 float(normal[2]), float(uv[0]), float(uv[1])});
-                rim.push_back({base + (i + 1) % n, -1, uv});
+                rim.push_back({base + (i + 1) % n, -1});
                 const auto &a = ring.uv[(i + n - 1) % n], &b = ring.uv[(i + 1) % n];
                 const double dx = uv[0] - a[0], dy = uv[1] - a[1], ex = b[0] - uv[0], ey = b[1] - uv[1];
                 // These are double projections of already quantized positions.
@@ -379,16 +413,13 @@ class MeshSplit
         };
         if (!append(outer))
             return false;
-        double expected = std::abs(outer.area);
-        for (auto hole : outer.holes) {
+        for (auto hole : outer.holes)
             if (!append(rings[hole]))
                 return false;
-            expected -= std::abs(rings[hole].area);
-        }
 
-        auto indices = mapbox::earcut<int32_t>(polygon);
+        indices = mapbox::earcut<int32_t>(polygon);
         const auto bridges = 2 * (outer.holes.size() - 1);
-        if (expected <= 0. || indices.size() != 3 * (corners.size() + bridges))
+        if (indices.size() != 3 * (corners.size() + bridges))
             return false;
         indices.reserve(3 * (rim.size() + bridges));
         for (auto &index : indices)
@@ -408,9 +439,40 @@ class MeshSplit
                 j = -1;
             }
         }
-        if (indices.size() != 3 * (rim.size() + bridges))
+        return indices.size() == 3 * (rim.size() + bridges);
+    }
+
+    bool CapWithHoles(const Ring &outer, const std::vector<Ring> &rings, const double *normal)
+    {
+        size_t countRim = outer.points.size();
+        double expected = std::abs(outer.area);
+        for (auto hole : outer.holes) {
+            countRim += rings[hole].points.size();
+            expected -= std::abs(rings[hole].area);
+        }
+        if (!(expected > 0.))
             return false;
-        const auto count = int32_t(rim.size());
+        std::vector<int32_t> indices;
+        if (outer.holes.size() != 1 || !TryStrip(outer, rings[outer.holes.front()], indices)) {
+            if (!TriangulateRims(outer, rings, countRim, indices))
+                return false;
+        }
+        const auto start = m_count + int32_t(m_new.size());
+        const auto count = int32_t(countRim);
+        std::vector<UV> projected;
+        projected.reserve(countRim);
+        auto append = [&](const Ring &ring) {
+            for (size_t i = 0; i < ring.points.size(); ++i) {
+                const auto &p = m_points[ring.points[i]].position;
+                const auto &uv = ring.uv[i];
+                m_new.push_back({float(p[0]), float(p[1]), float(p[2]), float(normal[0]), float(normal[1]),
+                                 float(normal[2]), float(uv[0]), float(uv[1])});
+                projected.push_back(uv);
+            }
+        };
+        append(outer);
+        for (auto hole : outer.holes)
+            append(rings[hole]);
         for (int32_t i = 0; i < count; ++i) {
             auto other = m_new[start - m_count + i];
             for (int j = 3; j < 6; ++j)
@@ -420,8 +482,7 @@ class MeshSplit
         double covered = 0.;
         for (size_t i = 0; i < indices.size(); i += 3) {
             const auto a = start + indices[i], b = start + indices[i + 1], c = start + indices[i + 2];
-            const auto &p = rim[indices[i]].uv, &q = rim[indices[i + 1]].uv, &r = rim[indices[i + 2]].uv;
-            const double area = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+            const double area = Turn(projected[indices[i]], projected[indices[i + 1]], projected[indices[i + 2]]);
             if (area <= 0.)
                 return false;
             covered += area;

@@ -55,6 +55,7 @@ def _check(vertices, faces, expected, probes, *, project=False, offset=.125):
         edges = np.vstack([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]])
         _, counts = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
         assert np.all(counts == 2)
+        assert len(np.unique(edges, axis=0)) == len(edges)
 
 
 @pytest.mark.parametrize("n,hard_edges", [(4, False), (8, True), (32, False), (64, True)])
@@ -240,3 +241,36 @@ def test_batch_invalid_job_does_not_publish_partial_results():
         _Infernux._split_projected_mesh_batch([job, (v, f, np.full(len(v), np.nan), *job[3:]), job, job])
     assert _Infernux._split_projected_mesh_batch([]) == []
     assert all(len(result) == 2 for result in _Infernux._split_projected_mesh_batch([job] * 4))
+
+
+@pytest.mark.parametrize("dense", [False, True])
+def test_rim_does_not_require_matching_sample_positions(dense):
+    # The bore is sampled at a different rate or with a large angular skew.
+    # Even equal vertex counts do not guarantee a non-folding correspondence.
+    n = 20
+    m = 2*n if dense else n
+    outer, of = _pipe(n)
+    inner, inf = _pipe(m)
+    theta = np.arange(m) * (2*np.pi/m)
+    theta += .89 * np.sin(theta)
+    yz = .78 * np.column_stack([np.cos(theta), np.sin(theta)])
+    inner[2*m:, 1:3] = np.tile(yz, (2, 1))
+    v = np.vstack((outer[:2*n], inner[2*m:]))
+    ends = []
+    for side in (0, 1):
+        base = 2*n+(1-side)*m
+        i = j = 0
+        while i < n or j < m:
+            a, c = side*n+i % n, base+j % m
+            if i < n and (j+1 >= m or (i+1)*2*np.pi/n <= theta[j+1]):
+                i += 1
+                tri = (a, side*n+i % n, c)
+            else:
+                j += 1
+                tri = (a, base+j % m, c)
+            ends.append((*(tri if side else tri[::-1]), 5))
+    bore = inf[inf[:, 3] == 4] + np.array([2*n-2*m]*3+[0], np.int32)
+    f = np.vstack([of[of[:, 3] == 2], bore, np.asarray(ends, np.int32)])
+    np.random.default_rng(710).shuffle(f)
+    expected = n/2*np.sin(2*np.pi/n) - .78**2/2*np.sin(np.roll(theta, -1)-theta).sum()
+    _check(v, f, expected, [(.21, .13), (.43, -.16)], project=True)
