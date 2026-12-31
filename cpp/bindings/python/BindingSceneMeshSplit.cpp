@@ -6,10 +6,10 @@
 
 #include <algorithm>
 #include <array>
+#include <assimp/contrib/earcut-hpp/earcut.hpp>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory_resource>
@@ -17,6 +17,7 @@
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace py = pybind11;
@@ -83,6 +84,7 @@ struct Crossing
         int32_t next, slot;
     };
     Link links[2]{};
+    int32_t forward = -1;
     int degree = 0;
     bool visited = false;
 
@@ -107,6 +109,9 @@ class MeshSplit
     // position, since UV seams and flat normals duplicate the same edge.
     bool Partition(const int32_t *indices, size_t count)
     {
+        // Single calls own the input through Result(); the batch binding keeps
+        // each input alive until the final parallel writes have completed.
+        m_indices = indices;
         for (size_t row = 0; row < count; ++row) {
             const auto *f = indices + row * 4;
             auto i = f[0], j = f[1], k = f[2], slot = f[3];
@@ -114,7 +119,7 @@ class MeshSplit
                 throw py::index_error("Mesh triangle references a missing vertex");
             const bool si = m_distances[i] > 0, sj = m_distances[j] > 0, sk = m_distances[k] > 0;
             if (si == sj && si == sk) {
-                m_sides[si].push_back({i, j, k, slot});
+                m_sides[si].push_back(static_cast<uint32_t>(row));
                 continue;
             }
             if (si == sj) {
@@ -136,6 +141,8 @@ class MeshSplit
             m_extra[!side].push_back({a, k, b, slot});
             const auto x = m_points[a - m_count].first, y = m_points[b - m_count].first;
             if (x != y) {
+                // Orient the section edge from the original triangle winding.
+                m_points[side ? x : y].forward = side ? y : x;
                 Connect(x, y, slot);
                 Connect(y, x, slot);
             }
@@ -143,32 +150,54 @@ class MeshSplit
         return true;
     }
 
+    struct Ring
+    {
+        std::vector<int32_t> points;
+        Point center{};
+        int32_t slot = 0;
+        std::vector<std::array<double, 2>> uv;
+        double area = 0.;
+        std::vector<size_t> holes;
+        bool hole = false;
+        bool counterclockwise = false;
+    };
+
     bool Close(const double *normal, const double *basis)
     {
-        std::vector<int32_t> loop;
+        std::vector<Ring> rings;
         for (int32_t first : m_order) {
             if (m_points[first].visited || m_points[first].degree != 2)
                 continue;
-            loop.clear();
-            int32_t previous = -1, current = first, slot = 0;
-            Point center{};
+            Ring ring;
+            int32_t previous = -1, current = first;
             while (!m_points[current].visited && m_points[current].degree == 2) {
                 auto &p = m_points[current];
                 p.visited = true;
-                loop.push_back(current);
+                ring.points.push_back(current);
                 for (int axis = 0; axis < 3; ++axis)
-                    center[axis] += p.position[axis];
+                    ring.center[axis] += p.position[axis];
                 auto edge = p.links[p.links[0].next == previous];
                 previous = current;
                 current = edge.next;
-                slot = edge.slot;
+                ring.slot = edge.slot;
             }
-            if (current != first || loop.size() < 3)
+            if (current != first || ring.points.size() < 3)
                 continue;
-            for (auto &x : center)
-                x /= static_cast<double>(loop.size());
-            if (!Cap(loop, slot, center, normal, basis))
+            for (auto &x : ring.center)
+                x /= static_cast<double>(ring.points.size());
+            rings.push_back(std::move(ring));
+        }
+        if (rings.size() > 1 && !GroupHoles(rings, basis))
+            return false;
+        for (const auto &ring : rings) {
+            if (ring.hole)
+                continue;
+            if (ring.holes.empty()) {
+                if (!Cap(ring.points, ring.slot, ring.center, normal, basis))
+                    return false;
+            } else if (!CapWithHoles(ring, rings, normal)) {
                 return false;
+            }
         }
         return true;
     }
@@ -177,7 +206,7 @@ class MeshSplit
     // general polygon clipping on exact decimal weld ties.
     py::tuple Result()
     {
-        if (m_points.empty() && (m_sides[0].empty() || m_sides[1].empty()))
+        if (Missed())
             return py::tuple(0);
         return py::make_tuple(Compact(0), Compact(1));
     }
@@ -221,6 +250,246 @@ class MeshSplit
         if (!m_points[i].degree)
             m_order.push_back(i);
         m_points[i].Connect(j, slot);
+    }
+
+    using UV = std::array<double, 2>;
+
+    static bool Contains(const std::vector<UV> &ring, const UV &p)
+    {
+        bool inside = false;
+        auto a = ring.back();
+        for (const auto &b : ring) {
+            if ((a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]))
+                inside = !inside;
+            a = b;
+        }
+        return inside;
+    }
+
+    bool GroupHoles(std::vector<Ring> &rings, const double *basis) const
+    {
+        // Loop discovery order depends on the face order. Recover the winding
+        // from the original clipped edges before comparing nested boundaries.
+        bool mixed = false;
+        for (auto &ring : rings) {
+            ring.uv.reserve(ring.points.size());
+            for (auto index : ring.points) {
+                // Project the actual float positions shared by the walls and caps.
+                // A diagonal intersection in a tapered wall can change sides of
+                // its chord on conversion. Keep the projection itself in double.
+                const auto &p = m_new[index];
+                ring.uv.push_back({p[0] * basis[0] + p[1] * basis[2] + p[2] * basis[4],
+                                   p[0] * basis[1] + p[1] * basis[3] + p[2] * basis[5]});
+            }
+            const auto &ids = ring.points;
+            const bool forward = m_points[ids[0]].forward == ids[1];
+            const auto origin = ring.uv.front();
+            for (size_t i = 0; i < ids.size(); ++i) {
+                const auto next = (i + 1) % ids.size();
+                if (m_points[ids[i]].forward != ids[forward ? next : (i + ids.size() - 1) % ids.size()])
+                    return false;
+                const auto &a = ring.uv[i], &b = ring.uv[next];
+                ring.area += (a[0] - origin[0]) * (b[1] - origin[1]) - (a[1] - origin[1]) * (b[0] - origin[0]);
+            }
+            ring.counterclockwise = ring.area > 0.;
+            if (!forward)
+                ring.area = -ring.area;
+            mixed |= (ring.area < 0.) != (rings.front().area < 0.);
+        }
+        // Nested solids with the same winding (e.g. material layers) are
+        // independent meshes. They must retain their individual caps.
+        if (!mixed)
+            return true;
+
+        std::vector<size_t> order(rings.size());
+        std::iota(order.begin(), order.end(), size_t(0));
+        std::sort(order.begin(), order.end(),
+                  [&](size_t a, size_t b) { return std::abs(rings[a].area) > std::abs(rings[b].area); });
+        for (size_t i = 1; i < order.size(); ++i) {
+            auto &child = rings[order[i]];
+            for (size_t j = i; j-- > 0;) {
+                auto &parent = rings[order[j]];
+                if (!Contains(parent.uv, child.uv.front()))
+                    continue;
+                // A solid island in a hole starts a new polygon.
+                if (!parent.hole && (child.area < 0.) != (parent.area < 0.)) {
+                    child.hole = true;
+                    parent.holes.push_back(order[i]);
+                }
+                break;
+            }
+        }
+        return true;
+    }
+
+    static double Turn(const UV &a, const UV &b, const UV &c)
+    {
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    }
+
+    // A lathed or extruded tube often has matching samples around both
+    // contours. Try an O(n) strip. Equal counts alone do not prove that the
+    // rings correspond: reject a folded or degenerate strip at any edge.
+    static bool TryStrip(const Ring &outer, const Ring &hole, std::vector<int32_t> &indices)
+    {
+        const auto n = int32_t(outer.points.size());
+        if (hole.points.size() != outer.points.size())
+            return false;
+        int32_t a = 0, c = 0;
+        double nearest = std::numeric_limits<double>::infinity();
+        for (int32_t j = 0; j < n; ++j) {
+            const double x = outer.uv[0][0] - hole.uv[j][0], y = outer.uv[0][1] - hole.uv[j][1];
+            if (x * x + y * y < nearest) {
+                c = j;
+                nearest = x * x + y * y;
+            }
+        }
+        const int32_t stepA = outer.counterclockwise ? 1 : n - 1;
+        const int32_t stepB = hole.counterclockwise ? 1 : n - 1;
+        indices.reserve(size_t(n) * 6);
+        for (int32_t j = 0; j < n; ++j) {
+            const auto b = (a + stepA) % n, d = (c + stepB) % n;
+            if (Turn(outer.uv[a], outer.uv[b], hole.uv[d]) > 0. && Turn(outer.uv[a], hole.uv[d], hole.uv[c]) > 0.)
+                indices.insert(indices.end(), {a, b, n + d, a, n + d, n + c});
+            else if (Turn(outer.uv[a], outer.uv[b], hole.uv[c]) > 0. && Turn(outer.uv[b], hole.uv[d], hole.uv[c]) > 0.)
+                indices.insert(indices.end(), {a, b, n + c, b, n + d, n + c});
+            else
+                return false;
+            a = b;
+            c = d;
+        }
+        return true;
+    }
+
+    static bool TriangulateRims(const Ring &outer, const std::vector<Ring> &rings, size_t countRim,
+                                std::vector<int32_t> &indices)
+    {
+        std::vector<std::vector<UV>> polygon;
+        // Ear clipping can discard collinear intersections (e.g. a cut through
+        // a quad diagonal). Tessellate the corners and split those boundary
+        // edges back into the exact segments shared with the clipped walls.
+        struct Rim
+        {
+            int32_t next, end;
+        };
+        std::vector<Rim> rim;
+        std::vector<int32_t> corners;
+        polygon.reserve(1 + outer.holes.size());
+        rim.reserve(countRim);
+        corners.reserve(countRim);
+        auto append = [&](const Ring &ring) {
+            auto &contour = polygon.emplace_back();
+            const auto base = int32_t(rim.size());
+            const auto first = corners.size();
+            const auto n = int32_t(ring.points.size());
+            contour.reserve(ring.points.size());
+            for (int32_t i = 0; i < n; ++i) {
+                const auto &uv = ring.uv[i];
+                rim.push_back({base + (i + 1) % n, -1});
+                const auto &a = ring.uv[(i + n - 1) % n], &b = ring.uv[(i + 1) % n];
+                const double dx = uv[0] - a[0], dy = uv[1] - a[1], ex = b[0] - uv[0], ey = b[1] - uv[1];
+                // These are double projections of already quantized positions.
+                // Treat only round-off as collinear. Dropping a real bend can
+                // invert a narrow triangle when the boundary is restored.
+                constexpr double parallel = 64. * std::numeric_limits<double>::epsilon();
+                if (std::abs(dx * ey - dy * ex) <= parallel * (dx * ex + dy * ey))
+                    continue;
+                corners.push_back(base + i);
+                // Use an oblique orthogonal frame only for earcut's horizontal hole bridges.
+                // Axis-aligned bridges can meet another rim at a collinear vertex.
+                // The output positions and cap UVs stay in the caller's frame.
+                contour.push_back({3. * uv[0] - 4. * uv[1], 4. * uv[0] + 3. * uv[1]});
+            }
+            if (contour.size() < 3)
+                return false;
+            int32_t current = corners.back();
+            for (auto i = first; i < corners.size(); ++i) {
+                while (current != corners[i]) {
+                    rim[current].end = corners[i];
+                    current = rim[current].next;
+                }
+            }
+            return true;
+        };
+        if (!append(outer))
+            return false;
+        for (auto hole : outer.holes)
+            if (!append(rings[hole]))
+                return false;
+
+        indices = mapbox::earcut<int32_t>(polygon);
+        const auto bridges = 2 * (outer.holes.size() - 1);
+        if (indices.size() != 3 * (corners.size() + bridges))
+            return false;
+        indices.reserve(3 * (rim.size() + bridges));
+        for (auto &index : indices)
+            index = corners[index];
+        for (size_t i = 0; i < indices.size(); i += 3) {
+            for (int j = 0; j < 3; ++j) {
+                const auto a = indices[i + j], b = indices[i + (j + 1) % 3];
+                const auto mid = rim[a].end == b ? rim[a].next : (rim[b].end == a ? rim[b].next : -1);
+                if (mid < 0 || mid == a || mid == b)
+                    continue;
+                if (indices.size() >= 3 * (rim.size() + bridges))
+                    return false;
+                const auto c = indices[i + (j + 2) % 3];
+                indices[i + (j + 1) % 3] = mid;
+                indices.insert(indices.end(), {mid, b, c});
+                // Either side of a corner can have more segments to split.
+                j = -1;
+            }
+        }
+        return indices.size() == 3 * (rim.size() + bridges);
+    }
+
+    bool CapWithHoles(const Ring &outer, const std::vector<Ring> &rings, const double *normal)
+    {
+        size_t countRim = outer.points.size();
+        double expected = std::abs(outer.area);
+        for (auto hole : outer.holes) {
+            countRim += rings[hole].points.size();
+            expected -= std::abs(rings[hole].area);
+        }
+        if (!(expected > 0.))
+            return false;
+        std::vector<int32_t> indices;
+        if (outer.holes.size() != 1 || !TryStrip(outer, rings[outer.holes.front()], indices)) {
+            if (!TriangulateRims(outer, rings, countRim, indices))
+                return false;
+        }
+        const auto start = m_count + int32_t(m_new.size());
+        const auto count = int32_t(countRim);
+        std::vector<UV> projected;
+        projected.reserve(countRim);
+        auto append = [&](const Ring &ring) {
+            for (size_t i = 0; i < ring.points.size(); ++i) {
+                const auto &p = m_points[ring.points[i]].position;
+                const auto &uv = ring.uv[i];
+                m_new.push_back({float(p[0]), float(p[1]), float(p[2]), float(normal[0]), float(normal[1]),
+                                 float(normal[2]), float(uv[0]), float(uv[1])});
+                projected.push_back(uv);
+            }
+        };
+        append(outer);
+        for (auto hole : outer.holes)
+            append(rings[hole]);
+        for (int32_t i = 0; i < count; ++i) {
+            auto other = m_new[start - m_count + i];
+            for (int j = 3; j < 6; ++j)
+                other[j] = -other[j];
+            m_new.push_back(other);
+        }
+        double covered = 0.;
+        for (size_t i = 0; i < indices.size(); i += 3) {
+            const auto a = start + indices[i], b = start + indices[i + 1], c = start + indices[i + 2];
+            const double area = Turn(projected[indices[i]], projected[indices[i + 1]], projected[indices[i + 2]]);
+            if (area <= 0.)
+                return false;
+            covered += area;
+            m_extra[0].push_back({a, b, c, outer.slot});
+            m_extra[1].push_back({a + count, c + count, b + count, outer.slot});
+        }
+        return std::abs(covered - expected) <= 1.e-5 * expected;
     }
 
     bool Cap(const std::vector<int32_t> &loop, int32_t slot, const Point &center, const double *normal,
@@ -345,42 +614,70 @@ class MeshSplit
     }
 
   public:
-    struct RawHalf
+    // A batch keeps only the compact index plan between worker phases.
+    // NumPy owns the final arrays; the workers never allocate Python objects.
+    struct Half
     {
-        std::vector<float> vertices;
-        std::vector<int32_t> faces;
+        std::vector<uint32_t> original;
+        std::vector<Face> extra;
+        std::vector<int32_t> remap;
+        int32_t count = 0;
+        float *vertices = nullptr;
+        int32_t *faces = nullptr;
+
+        template <class Visit> void ForEachFace(const int32_t *indices, Visit visit) const
+        {
+            for (auto row : original)
+                visit(indices + size_t(row) * 4);
+            for (const auto &face : extra)
+                visit(face.data());
+        }
+
+        py::tuple Allocate()
+        {
+            py::array_t<float> v({count, 8});
+            py::array_t<int32_t> f({int(original.size() + extra.size()), 4});
+            vertices = v.mutable_data();
+            faces = f.mutable_data();
+            return py::make_tuple(std::move(v), std::move(f));
+        }
+
+        void Write(const float *input, size_t vertexCount, const int32_t *indices,
+                   const std::vector<Vertex> &added) const
+        {
+            auto *v = vertices;
+            for (size_t i = 0; i < remap.size(); ++i) {
+                if (remap[i] >= 0) {
+                    const auto *src = i < vertexCount ? input + i * 8 : added[i - vertexCount].data();
+                    v = std::copy_n(src, 8, v);
+                }
+            }
+            auto *out = faces;
+            ForEachFace(indices, [&](const int32_t *f) {
+                for (int j = 0; j < 3; ++j)
+                    *out++ = remap[f[j]];
+                *out++ = f[3];
+            });
+        }
     };
 
-    RawHalf CompactRaw(int side) const
+    Half PrepareHalf(int side)
     {
-        std::vector<int32_t> remap(m_count + m_new.size(), -1);
-        const auto &original = m_sides[side], &extra = m_extra[side];
-        for (auto *stream : {&original, &extra})
-            for (const auto &f : *stream)
-                remap[f[0]] = remap[f[1]] = remap[f[2]] = 0;
-        int32_t count = 0;
-        for (auto &index : remap)
+        Half half;
+        half.original = std::move(m_sides[side]);
+        half.extra = std::move(m_extra[side]);
+        half.remap.assign(m_count + m_new.size(), -1);
+        half.ForEachFace(m_indices,
+                         [&](const int32_t *f) { half.remap[f[0]] = half.remap[f[1]] = half.remap[f[2]] = 0; });
+        for (auto &index : half.remap)
             if (index == 0)
-                index = count++;
-        RawHalf out;
-        out.vertices.resize(static_cast<size_t>(count) * 8);
-        out.faces.resize((original.size() + extra.size()) * 4);
-        auto *v = out.vertices.data();
-        for (size_t i = 0; i < remap.size(); ++i) {
-            if (remap[i] >= 0) {
-                auto *src = i < size_t(m_count) ? m_vertices + i * 8 : m_new[i - m_count].data();
-                v = std::copy_n(src, 8, v);
-            }
-        }
-        auto *fOut = out.faces.data();
-        for (auto *stream : {&original, &extra}) {
-            for (const auto &f : *stream) {
-                for (int j = 0; j < 3; ++j)
-                    *fOut++ = remap[f[j]];
-                *fOut++ = f[3];
-            }
-        }
-        return out;
+                index = half.count++;
+        return half;
+    }
+
+    std::vector<Vertex> TakeNewVertices()
+    {
+        return std::move(m_new);
     }
 
     bool Missed() const noexcept
@@ -389,42 +686,21 @@ class MeshSplit
     }
 
   private:
-    py::tuple Compact(int side) const
+    py::tuple Compact(int side)
     {
-        std::vector<int32_t> remap(m_count + m_new.size(), -1);
-        const auto &original = m_sides[side], &extra = m_extra[side];
-        for (auto *stream : {&original, &extra})
-            for (const auto &f : *stream)
-                remap[f[0]] = remap[f[1]] = remap[f[2]] = 0;
-        int32_t count = 0;
-        for (auto &index : remap)
-            if (index == 0)
-                index = count++;
-        py::array_t<float> vertices({count, 8});
-        py::array_t<int32_t> faces({int(original.size() + extra.size()), 4});
-        auto *v = vertices.mutable_data();
-        for (size_t i = 0; i < remap.size(); ++i) {
-            if (remap[i] >= 0) {
-                auto *src = i < size_t(m_count) ? m_vertices + i * 8 : m_new[i - m_count].data();
-                v = std::copy_n(src, 8, v);
-            }
-        }
-        auto *out = faces.mutable_data();
-        for (auto *stream : {&original, &extra}) {
-            for (const auto &f : *stream) {
-                for (int j = 0; j < 3; ++j)
-                    *out++ = remap[f[j]];
-                *out++ = f[3];
-            }
-        }
-        return py::make_tuple(std::move(vertices), std::move(faces));
+        auto half = PrepareHalf(side);
+        auto result = half.Allocate();
+        half.Write(m_vertices, size_t(m_count), m_indices, m_new);
+        return result;
     }
 
     const float *m_vertices;
     int32_t m_count;
     const double *m_distances;
     std::vector<Vertex> m_new;
-    std::vector<Face> m_sides[2], m_extra[2];
+    const int32_t *m_indices = nullptr;
+    std::vector<uint32_t> m_sides[2];
+    std::vector<Face> m_extra[2];
     std::vector<Crossing> m_points;
     std::vector<int32_t> m_order;
     // Most cuts cross only a few dozen edges. Keep their hash nodes local to
@@ -587,7 +863,8 @@ py::list SplitProjectedMeshBatch(py::sequence jobs)
             InvalidIndex,
             NonFiniteHeight
         } outcome = Outcome::Declined;
-        MeshSplit::RawHalf left, right;
+        MeshSplit::Half left, right;
+        std::vector<Vertex> added;
     };
 
     const size_t jobCount = py::len(jobs);
@@ -681,22 +958,24 @@ py::list SplitProjectedMeshBatch(py::sequence jobs)
             task.outcome = BatchJob::Outcome::Missed;
             return;
         }
-        task.left = split.CompactRaw(0);
-        task.right = split.CompactRaw(1);
+        task.left = split.PrepareHalf(0);
+        task.right = split.PrepareHalf(1);
+        task.added = split.TakeNewVertices();
         task.outcome = BatchJob::Outcome::Split;
     };
 
-    {
+    auto parallel = [&](auto &work) {
         py::gil_scoped_release release;
         if (jobCount >= 4 && JobSystem::IsAvailable()) {
             JobSystem::Get().ParallelFor(
-                static_cast<uint32_t>(jobCount), [&](uint32_t idx) { runOne(static_cast<size_t>(idx)); },
+                static_cast<uint32_t>(jobCount), [&](uint32_t idx) { work(static_cast<size_t>(idx)); },
                 JobDomain::Physics);
         } else {
             for (size_t idx = 0; idx < jobCount; ++idx)
-                runOne(idx);
+                work(idx);
         }
-    }
+    };
+    parallel(runOne);
 
     for (const auto &task : tasks) {
         if (task.outcome == BatchJob::Outcome::NonFiniteHeight)
@@ -705,28 +984,29 @@ py::list SplitProjectedMeshBatch(py::sequence jobs)
             throw py::index_error("Mesh triangle references a missing vertex");
     }
 
-    auto wrapHalf = [](const MeshSplit::RawHalf &half) {
-        py::array_t<float> v({static_cast<py::ssize_t>(half.vertices.size() / 8), py::ssize_t(8)});
-        py::array_t<int32_t> f({static_cast<py::ssize_t>(half.faces.size() / 4), py::ssize_t(4)});
-        if (!half.vertices.empty())
-            std::memcpy(v.mutable_data(), half.vertices.data(), half.vertices.size() * sizeof(float));
-        if (!half.faces.empty())
-            std::memcpy(f.mutable_data(), half.faces.data(), half.faces.size() * sizeof(int32_t));
-        return py::make_tuple(std::move(v), std::move(f));
-    };
-
+    // Keep the input arrays and all output owners alive across the second
+    // GIL release. Each worker writes to its own arrays, without a staging
+    // vector, zero fill or a serial memcpy back into Python.
     py::list results(jobCount);
     for (size_t idx = 0; idx < jobCount; ++idx) {
-        const auto &task = tasks[idx];
+        auto &task = tasks[idx];
         py::object entry;
         if (task.outcome == BatchJob::Outcome::Declined)
             entry = py::none();
         else if (task.outcome == BatchJob::Outcome::Missed)
             entry = py::tuple(0);
         else
-            entry = py::make_tuple(wrapHalf(task.left), wrapHalf(task.right));
+            entry = py::make_tuple(task.left.Allocate(), task.right.Allocate());
         PyList_SET_ITEM(results.ptr(), static_cast<py::ssize_t>(idx), entry.release().ptr());
     }
+    auto write = [&](size_t idx) {
+        const auto &task = tasks[idx];
+        if (task.outcome == BatchJob::Outcome::Split) {
+            task.left.Write(task.vertices, size_t(task.vertexCount), task.faces, task.added);
+            task.right.Write(task.vertices, size_t(task.vertexCount), task.faces, task.added);
+        }
+    };
+    parallel(write);
     return results;
 }
 
