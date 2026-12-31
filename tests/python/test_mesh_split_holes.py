@@ -197,3 +197,46 @@ def test_perforated_panel_keeps_square_windows():
     v[:, :3] = vertices
     _check(v, np.asarray(faces, np.int32), len(cells),
            [(y+.371, z+.427) for y, z in holes], project=True)
+
+
+@pytest.mark.parametrize("jobs", [1, 8])
+def test_batch_owns_writable_independent_outputs(jobs):
+    v, f = _pipe(16)
+    normal = np.array([1., 0., 0.])
+    h = v[:, 0].astype(float)
+    job = (v, f, h, normal, .125, 1.e-6)
+    expected = _Infernux._split_projected_mesh(*job)
+    results = _Infernux._split_projected_mesh_batch([job] * jobs)
+    assert len(results) == jobs
+    for item in results:
+        for points, faces in item:
+            assert points.flags.owndata and points.flags.writeable and points.flags.c_contiguous
+            assert faces.flags.owndata and faces.flags.writeable and faces.flags.c_contiguous
+            assert not np.shares_memory(points, v)
+            assert not np.shares_memory(faces, f)
+    # Discard all but one pair, overwrite all inputs and reuse the worker pool.
+    points, faces = results[-1][0]
+    if jobs > 1:
+        results[0][0][0][:] = 0
+        results[0][0][1][:] = 0
+    del results
+    _Infernux._split_projected_mesh_batch([job] * jobs)
+    v[:] = 0
+    f[:] = 0
+    h[:] = 0
+    np.testing.assert_array_equal(points, expected[0][0])
+    np.testing.assert_array_equal(faces, expected[0][1])
+
+
+def test_batch_invalid_job_does_not_publish_partial_results():
+    v, f = _pipe(8)
+    normal = np.array([1., 0., 0.])
+    job = (v, f, None, normal, .125, 1.e-6)
+    bad = f.copy()
+    bad[-1, 2] = len(v)
+    with pytest.raises(IndexError, match="missing vertex"):
+        _Infernux._split_projected_mesh_batch([job, job, (v, bad, *job[2:]), job])
+    with pytest.raises(ValueError, match="finite"):
+        _Infernux._split_projected_mesh_batch([job, (v, f, np.full(len(v), np.nan), *job[3:]), job, job])
+    assert _Infernux._split_projected_mesh_batch([]) == []
+    assert all(len(result) == 2 for result in _Infernux._split_projected_mesh_batch([job] * 4))

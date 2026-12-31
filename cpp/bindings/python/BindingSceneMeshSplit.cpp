@@ -10,7 +10,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory_resource>
@@ -111,7 +110,7 @@ class MeshSplit
     bool Partition(const int32_t *indices, size_t count)
     {
         // Single calls own the input through Result(); the batch binding keeps
-        // each input alive until both raw halves have been compacted.
+        // each input alive until the final parallel writes have completed.
         m_indices = indices;
         for (size_t row = 0; row < count; ++row) {
             const auto *f = indices + row * 4;
@@ -554,21 +553,70 @@ class MeshSplit
     }
 
   public:
-    struct RawHalf
+    // A batch keeps only the compact index plan between worker phases.
+    // NumPy owns the final arrays; the workers never allocate Python objects.
+    struct Half
     {
-        std::vector<float> vertices;
-        std::vector<int32_t> faces;
+        std::vector<uint32_t> original;
+        std::vector<Face> extra;
+        std::vector<int32_t> remap;
+        int32_t count = 0;
+        float *vertices = nullptr;
+        int32_t *faces = nullptr;
+
+        template <class Visit> void ForEachFace(const int32_t *indices, Visit visit) const
+        {
+            for (auto row : original)
+                visit(indices + size_t(row) * 4);
+            for (const auto &face : extra)
+                visit(face.data());
+        }
+
+        py::tuple Allocate()
+        {
+            py::array_t<float> v({count, 8});
+            py::array_t<int32_t> f({int(original.size() + extra.size()), 4});
+            vertices = v.mutable_data();
+            faces = f.mutable_data();
+            return py::make_tuple(std::move(v), std::move(f));
+        }
+
+        void Write(const float *input, size_t vertexCount, const int32_t *indices,
+                   const std::vector<Vertex> &added) const
+        {
+            auto *v = vertices;
+            for (size_t i = 0; i < remap.size(); ++i) {
+                if (remap[i] >= 0) {
+                    const auto *src = i < vertexCount ? input + i * 8 : added[i - vertexCount].data();
+                    v = std::copy_n(src, 8, v);
+                }
+            }
+            auto *out = faces;
+            ForEachFace(indices, [&](const int32_t *f) {
+                for (int j = 0; j < 3; ++j)
+                    *out++ = remap[f[j]];
+                *out++ = f[3];
+            });
+        }
     };
 
-    RawHalf CompactRaw(int side) const
+    Half PrepareHalf(int side)
     {
-        RawHalf out;
-        CompactInto(side, [&](int32_t count, size_t faces) {
-            out.vertices.resize(size_t(count) * 8);
-            out.faces.resize(faces * 4);
-            return std::pair{out.vertices.data(), out.faces.data()};
-        });
-        return out;
+        Half half;
+        half.original = std::move(m_sides[side]);
+        half.extra = std::move(m_extra[side]);
+        half.remap.assign(m_count + m_new.size(), -1);
+        half.ForEachFace(m_indices,
+                         [&](const int32_t *f) { half.remap[f[0]] = half.remap[f[1]] = half.remap[f[2]] = 0; });
+        for (auto &index : half.remap)
+            if (index == 0)
+                index = half.count++;
+        return half;
+    }
+
+    std::vector<Vertex> TakeNewVertices()
+    {
+        return std::move(m_new);
     }
 
     bool Missed() const noexcept
@@ -577,48 +625,12 @@ class MeshSplit
     }
 
   private:
-    // The parallel path must not allocate Python objects without the GIL.
-    // Share the vertex remap and the ordered face traversal, not the allocator.
-    template <class Allocate> void CompactInto(int side, Allocate allocate) const
+    py::tuple Compact(int side)
     {
-        std::vector<int32_t> remap(m_count + m_new.size(), -1);
-        const auto forEachFace = [&](auto visit) {
-            for (auto row : m_sides[side])
-                visit(m_indices + size_t(row) * 4);
-            for (const auto &face : m_extra[side])
-                visit(face.data());
-        };
-        forEachFace([&](const int32_t *f) { remap[f[0]] = remap[f[1]] = remap[f[2]] = 0; });
-        int32_t count = 0;
-        for (auto &index : remap)
-            if (index == 0)
-                index = count++;
-        const auto buffers = allocate(count, m_sides[side].size() + m_extra[side].size());
-        auto *vertices = buffers.first;
-        auto *faces = buffers.second;
-        for (size_t i = 0; i < remap.size(); ++i) {
-            if (remap[i] >= 0) {
-                auto *src = i < size_t(m_count) ? m_vertices + i * 8 : m_new[i - m_count].data();
-                vertices = std::copy_n(src, 8, vertices);
-            }
-        }
-        forEachFace([&](const int32_t *f) {
-            for (int j = 0; j < 3; ++j)
-                *faces++ = remap[f[j]];
-            *faces++ = f[3];
-        });
-    }
-
-    py::tuple Compact(int side) const
-    {
-        py::array_t<float> vertices;
-        py::array_t<int32_t> faces;
-        CompactInto(side, [&](int32_t count, size_t faceCount) {
-            vertices = py::array_t<float>({count, 8});
-            faces = py::array_t<int32_t>({int(faceCount), 4});
-            return std::pair{vertices.mutable_data(), faces.mutable_data()};
-        });
-        return py::make_tuple(std::move(vertices), std::move(faces));
+        auto half = PrepareHalf(side);
+        auto result = half.Allocate();
+        half.Write(m_vertices, size_t(m_count), m_indices, m_new);
+        return result;
     }
 
     const float *m_vertices;
@@ -790,7 +802,8 @@ py::list SplitProjectedMeshBatch(py::sequence jobs)
             InvalidIndex,
             NonFiniteHeight
         } outcome = Outcome::Declined;
-        MeshSplit::RawHalf left, right;
+        MeshSplit::Half left, right;
+        std::vector<Vertex> added;
     };
 
     const size_t jobCount = py::len(jobs);
@@ -884,22 +897,24 @@ py::list SplitProjectedMeshBatch(py::sequence jobs)
             task.outcome = BatchJob::Outcome::Missed;
             return;
         }
-        task.left = split.CompactRaw(0);
-        task.right = split.CompactRaw(1);
+        task.left = split.PrepareHalf(0);
+        task.right = split.PrepareHalf(1);
+        task.added = split.TakeNewVertices();
         task.outcome = BatchJob::Outcome::Split;
     };
 
-    {
+    auto parallel = [&](auto &work) {
         py::gil_scoped_release release;
         if (jobCount >= 4 && JobSystem::IsAvailable()) {
             JobSystem::Get().ParallelFor(
-                static_cast<uint32_t>(jobCount), [&](uint32_t idx) { runOne(static_cast<size_t>(idx)); },
+                static_cast<uint32_t>(jobCount), [&](uint32_t idx) { work(static_cast<size_t>(idx)); },
                 JobDomain::Physics);
         } else {
             for (size_t idx = 0; idx < jobCount; ++idx)
-                runOne(idx);
+                work(idx);
         }
-    }
+    };
+    parallel(runOne);
 
     for (const auto &task : tasks) {
         if (task.outcome == BatchJob::Outcome::NonFiniteHeight)
@@ -908,28 +923,29 @@ py::list SplitProjectedMeshBatch(py::sequence jobs)
             throw py::index_error("Mesh triangle references a missing vertex");
     }
 
-    auto wrapHalf = [](const MeshSplit::RawHalf &half) {
-        py::array_t<float> v({static_cast<py::ssize_t>(half.vertices.size() / 8), py::ssize_t(8)});
-        py::array_t<int32_t> f({static_cast<py::ssize_t>(half.faces.size() / 4), py::ssize_t(4)});
-        if (!half.vertices.empty())
-            std::memcpy(v.mutable_data(), half.vertices.data(), half.vertices.size() * sizeof(float));
-        if (!half.faces.empty())
-            std::memcpy(f.mutable_data(), half.faces.data(), half.faces.size() * sizeof(int32_t));
-        return py::make_tuple(std::move(v), std::move(f));
-    };
-
+    // Keep the input arrays and all output owners alive across the second
+    // GIL release. Each worker writes to its own arrays, without a staging
+    // vector, zero fill or a serial memcpy back into Python.
     py::list results(jobCount);
     for (size_t idx = 0; idx < jobCount; ++idx) {
-        const auto &task = tasks[idx];
+        auto &task = tasks[idx];
         py::object entry;
         if (task.outcome == BatchJob::Outcome::Declined)
             entry = py::none();
         else if (task.outcome == BatchJob::Outcome::Missed)
             entry = py::tuple(0);
         else
-            entry = py::make_tuple(wrapHalf(task.left), wrapHalf(task.right));
+            entry = py::make_tuple(task.left.Allocate(), task.right.Allocate());
         PyList_SET_ITEM(results.ptr(), static_cast<py::ssize_t>(idx), entry.release().ptr());
     }
+    auto write = [&](size_t idx) {
+        const auto &task = tasks[idx];
+        if (task.outcome == BatchJob::Outcome::Split) {
+            task.left.Write(task.vertices, size_t(task.vertexCount), task.faces, task.added);
+            task.right.Write(task.vertices, size_t(task.vertexCount), task.faces, task.added);
+        }
+    };
+    parallel(write);
     return results;
 }
 
