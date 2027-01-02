@@ -644,28 +644,12 @@ class SceneViewGizmoMixin:
         if handle == 0:
             return False  # not hovering any gizmo handle
 
-        # -----------------------------------------------------------
-        # DRAG START
-        # -----------------------------------------------------------
         if left_clicked:
-            # A parent pivot can appear exactly under the last click. Keep
-            # a stationary click in the cycle until the pointer actually drags.
-            from infernux.engine.interaction import SelectionService
+            # A pivot can cover a member even on the first click after a tree
+            # selection. Only start a transform transaction once the mouse moves.
+            self._begin_scene_selection((local_mx, local_my), self._scene_pick_mode(ctx), handle)
 
-            cycle = self._pick_cycle
-            point = local_mx, local_my
-            pick_mode = self._scene_pick_mode(ctx)
-            if pick_mode or (cycle and len(cycle.order) > 1 and cycle.matches(
-                self._pick_scope(scene_w, scene_h), point, SelectionService.instance().revision
-            )):
-                self._begin_scene_selection(point, pick_mode, handle)
-                return True
-            self._pick_cycle = None
-            self._start_gizmo_drag(engine, handle, ctx, local_mx, local_my,
-                                   scene_w, scene_h, mode)
-            return True  # the pressed editor handle owns this pointer edge
-
-        return True  # hovering a gizmo handle — consume to suppress picking
+        return True
 
     def _gizmo_basis_axes(self, obj=None):
         if self._coord_space == 1 and obj is not None:

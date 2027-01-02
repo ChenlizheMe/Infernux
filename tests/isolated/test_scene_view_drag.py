@@ -174,6 +174,7 @@ def _marquee(editor, project):
     assert set(selection.scene_object_ids()) == {first, second}
     yield from gesture((0.78, 0.7), None, {third})
     yield from gesture(b, a, {first, second, third}, modifier=225)
+    assert inspector.get_selected_object_id() == third
     yield from gesture(b, a, {third}, modifier=224)
     yield from gesture((0.25, 0.7), None, {first, third}, modifier=225)
     yield from gesture((0.78, 0.7), None, {first, third}, modifier=225)
@@ -264,6 +265,12 @@ def _marquee(editor, project):
         yield from gesture((.35, .7), None, {obj.id})
     yield from click_row(member)
     assert inspector.get_selected_object_id() == member.id
+    yield from click_row(instance)
+    assert inspector.get_selected_object_id() == instance.id
+    # A Hierarchy selection has no prior Scene pick at this pivot.
+    yield from gesture((.35, .7), None, {member.id})
+    yield from gesture((.35, .7), None, {instance.id})
+    yield from gesture((.31, .61), (.39, .79), {member.id})
 
 
 def _run(project, scenario):

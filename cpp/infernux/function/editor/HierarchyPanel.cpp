@@ -1309,7 +1309,7 @@ void HierarchyPanel::RenderFlatItem(InxGUIContext *ctx, const FlatItem &item, fl
     // Double-click frame selected through the shared editor command path.
     // A rapid expand/collapse gesture on the disclosure arrow is not a row
     // activation. Keep it from leaking into the double-click frame command.
-    if (!toggledOpen && ctx->IsMouseDoubleClicked(0) && ctx->IsItemHovered()) {
+    if (!toggledOpen && ctx->IsMouseDoubleClicked(0) && ctx->IsItemHovered() && !IsShift(ctx) && !IsCtrl(ctx)) {
         ExecuteEditorCommand("scene.frame_selected", std::to_string(objId), "pointer");
     }
 
@@ -1379,10 +1379,7 @@ void HierarchyPanel::VisiblePreRender(InxGUIContext *ctx)
                 ImGui::IsMouseHoveringRect(m_pressedRowMin, m_pressedRowMax, false)) {
                 uint64_t pid = m_pendingSelectId;
 
-                if (m_pendingCtrl) {
-                    if (toggleId)
-                        toggleId(pid);
-                } else if (m_pendingShift) {
+                if (m_pendingShift) {
                     Scene *scene = SceneManager::Instance().GetActiveScene();
                     // Changes between press and release use the same projection
                     // as rendering, including scene folds and runtime residency.
@@ -1395,6 +1392,9 @@ void HierarchyPanel::VisiblePreRender(InxGUIContext *ctx)
                         setOrderedIds(orderedIds);
                     if (rangeSelectId && std::find(orderedIds.begin(), orderedIds.end(), pid) != orderedIds.end())
                         rangeSelectId(pid);
+                } else if (m_pendingCtrl) {
+                    if (toggleId)
+                        toggleId(pid);
                 } else {
                     if (selectId)
                         selectId(pid);

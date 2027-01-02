@@ -94,10 +94,6 @@ class _PickCycle:
     index: int
     revision: int
 
-    def matches(self, scope, point, revision):
-        return (self.scope == scope and self.revision == revision
-                and abs(point[0] - self.point[0]) <= 3.0 and abs(point[1] - self.point[1]) <= 3.0)
-
     def next_index(self, order):
         # A changed object behind the current one must not restart the cycle.
         end = self.index + 1
@@ -240,7 +236,7 @@ class SceneViewPickingMixin:
             if gesture.dragging:
                 self._finalize_box_select(vp, x0, y0, x1, y1, gesture.mode)
             else:
-                self._select_scene_point(vp, gesture.start, gesture.mode)
+                self._select_scene_point(vp, gesture.start, gesture.mode, over_handle=bool(gesture.handle))
             return
 
         if gesture.dragging:
@@ -253,17 +249,28 @@ class SceneViewPickingMixin:
     def _pick_scope(self, width, height):
         return self.viewed_world_id, self.document_id, int(width), int(height)
 
-    def _select_scene_point(self, vp, point, mode=ScenePickMode.REPLACE):
+    def _select_scene_point(self, vp, point, mode=ScenePickMode.REPLACE, *, over_handle=False):
         from infernux.engine.interaction import SelectionService
 
         scope = self._pick_scope(vp.width, vp.height)
-        revision = SelectionService.instance().revision
+        selection = SelectionService.instance()
+        revision = selection.revision
         self._pending_scene_pick = None
         cycle = self._pick_cycle
         if cycle and (mode or cycle.scope != scope or cycle.revision != revision):
             self._pick_cycle = None
 
         hits, precise = self._scene_point_hits(point, vp)
+        if over_handle and not mode and selection.primary_scene_object_id() not in hits:
+            # A bare axis extending past the selected geometry should not
+            # select the floor behind it. A selected parent can have no mesh.
+            from infernux.lib import SceneManager
+
+            obj = SceneManager.instance().find_runtime_object_by_id(hits[0]) if hits else None
+            while obj is not None and obj.id != selection.primary_scene_object_id():
+                obj = obj.get_parent()
+            if obj is None:
+                return
         # Modified clicks need the same visible surface as normal clicks.
         if not precise and self._engine:
             request = self._engine.request_scene_object_pick(*point, vp.width, vp.height)

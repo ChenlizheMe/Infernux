@@ -16,11 +16,9 @@
 #include <function/renderer/InxRenderer.h>
 #include <function/renderer/SceneIconPicking.h>
 #include <function/renderer/SceneRenderGraph.h>
-#include <function/scene/Collider.h>
 #include <function/scene/MeshRenderer.h>
 #include <function/scene/SceneRenderBridge.h>
 #include <function/scene/SkinnedMeshRenderer.h>
-#include <function/scene/physics/PhysicsECSStore.h>
 #include <function/scene/physics/PhysicsWorld.h>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -664,12 +662,6 @@ std::vector<uint64_t> Infernux::PickSceneObjectsInRect(float x0, float y0, float
         renderer->GetWorldBounds(minimum, maximum);
         collect(object->GetID(), (minimum + maximum) * 0.5f);
     }
-    PhysicsECSStore::Instance().ForEachAliveCollider([&](const ColliderECSData &data) {
-        auto *collider = data.owner;
-        auto *object = collider ? collider->GetGameObject() : nullptr;
-        if (object && collider->IsEnabled() && object->IsActiveInHierarchy() && !object->HasComponent<MeshRenderer>())
-            collect(object->GetID(), object->GetTransform()->TransformPoint(data.center));
-    });
     if (auto *buffer = m_renderer->GetGizmosDrawCallBuffer(); buffer && buffer->HasIconData()) {
         for (const auto &icon : buffer->GetIconEntries())
             collect(icon.objectId, icon.position);

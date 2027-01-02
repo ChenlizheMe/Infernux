@@ -283,12 +283,34 @@ class SelectionService:
         object_id = int(object_id)
         if object_id <= 0:
             return self.clear(reason=reason, record_history=record_history)
-        return self.range_select(
-            SelectionTarget.scene_object(object_id),
-            owner_id=owner_id,
-            reason=reason,
-            record_history=record_history,
-        )
+        target = SelectionTarget.scene_object(object_id)
+        before = self._snapshot
+        ordered = self._ordered_targets.get(owner_id, ())
+        if before.domain is not SelectionDomain.SCENE_OBJECT or len(before.targets) < 2:
+            return self.range_select(target, owner_id=owner_id, reason=reason, record_history=record_history)
+
+        # Ctrl can leave holes. Shift extends the nearer end without filling
+        # those holes. Clicking inside a range moves the last active end.
+        rows = {item: i for i, item in enumerate(ordered)}
+        visible = [rows[item] for item in before.targets if item in rows]
+        if not visible or target not in rows:
+            return self.select(target, owner_id=owner_id, reason=reason, record_history=record_history)
+        if target == before.primary:
+            return False
+        first, last = min(visible), max(visible)
+        index = rows[target]
+        forward = rows.get(before.primary, index) < index
+        if target not in before.targets:
+            edge = first if index < first or (index < last and forward) else last
+            lo, hi = sorted((edge, index))
+            targets = before.targets + ordered[lo:hi + 1]
+            anchor = before.anchor
+        else:
+            anchor = ordered[last if forward else first]
+            lo, hi = sorted((rows[anchor], index))
+            targets = ordered[lo:hi + 1]
+        return self.replace(targets, owner_id=owner_id, primary=target, anchor=anchor,
+                            reason=reason, record_history=record_history)
 
     def replace_scene_objects(
         self,
@@ -340,9 +362,10 @@ class SelectionService:
         if additive and before.domain is SelectionDomain.SCENE_OBJECT:
             targets = tuple(dict.fromkeys(before.targets + targets))
             anchor = before.anchor if before.anchor in targets else None
+            primary = before.primary
         else:
             anchor = None
-        primary = targets[-1] if targets else None
+            primary = targets[0] if targets else None
         return self.replace(
             targets,
             owner_id=owner_id if targets else "",
@@ -425,7 +448,7 @@ class SelectionService:
         targets = list(before.targets)
         if target in targets:
             targets.remove(target)
-            primary = targets[-1] if targets else None
+            primary = before.primary if before.primary in targets else (targets[-1] if targets else None)
             anchor = before.anchor if before.anchor in targets else primary
         else:
             targets.append(target)
