@@ -1091,7 +1091,7 @@ void HierarchyPanel::RenderSceneHeader(InxGUIContext *ctx, Scene *scene)
         ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(dotX, (rootMin.y + rootMax.y) * 0.5f), 3 * dpi,
                                                     ImGui::GetColorU32(EditorThemeRegistry::Color("ROLE_ACCENT")));
     }
-    const bool leftClicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
+    const bool leftClicked = ImGui::IsItemClicked(ImGuiMouseButton_Left) && !ImGui::IsItemToggledOpen();
     if (leftClicked) {
         m_pendingSceneSelectWorldId = worldId;
         ExecuteEditorCommand("scene.set_active", std::to_string(worldId), "pointer");
@@ -1278,12 +1278,14 @@ void HierarchyPanel::RenderFlatItem(InxGUIContext *ctx, const FlatItem &item, fl
         ExecuteEditorCommand("hierarchy.set_expanded", TreeExpandedCommandArgument(objId, isOpen), "pointer");
 
     // ── Selection ───────────────────────────────────────────────
-    if (ctx->IsItemClicked(0)) {
+    if (!toggledOpen && ctx->IsItemClicked(0)) {
         m_selectedSceneWorldId = 0;
         m_pendingSceneSelectWorldId = 0;
         if (m_renameId && m_renameId != objId)
             CancelRename();
         m_pendingSelectId = objId;
+        m_pressedRowMin = ImGui::GetItemRectMin();
+        m_pressedRowMax = ImGui::GetItemRectMax();
         m_pendingCtrl = IsCtrl(ctx);
         m_pendingShift = IsShift(ctx);
     }
@@ -1313,17 +1315,9 @@ void HierarchyPanel::RenderFlatItem(InxGUIContext *ctx, const FlatItem &item, fl
 
     // ── Drag source ─────────────────────────────────────────────
     if (ctx->BeginDragDropSource(0)) {
-        // Unity selects an unselected row when its drag actually begins. This
-        // clears a stale selection on the prospective parent, so that row can
-        // display the ordinary neutral hover while the source owns the muted
-        // accent selection.
-        if (m_selIds.count(objId) == 0) {
-            m_selectedSceneWorldId = 0;
-            m_pendingSceneSelectWorldId = 0;
-            if (selectId)
-                selectId(objId);
-            SyncSelectionCache();
-        }
+        // Keep the Inspector target alive while assigning a different row
+        // to one of its object fields. GetDragIds resolves the payload.
+        m_pendingSelectId = 0;
         m_draggedObjectId = objId;
         ctx->SetDragDropPayload(DRAG_DROP_TYPE, objId);
         int n = m_selIds.count(objId) ? m_selCount : 1;
@@ -1381,7 +1375,8 @@ void HierarchyPanel::VisiblePreRender(InxGUIContext *ctx)
     auto pendingStart = Clock::now();
     if (m_pendingSelectId != 0) {
         if (!ctx->IsMouseButtonDown(0)) {
-            if (!ctx->IsMouseDragging(0)) {
+            if (ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
+                ImGui::IsMouseHoveringRect(m_pressedRowMin, m_pressedRowMax, false)) {
                 uint64_t pid = m_pendingSelectId;
 
                 if (m_pendingCtrl) {

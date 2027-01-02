@@ -1063,24 +1063,22 @@ class BootstrapSelectionMixin:
             record_history=not (len(targets) == 1 and str(primary_path).casefold().endswith(".scene")),
         )
 
-    def _on_scene_view_picked(self, object_id: int, ctrl: bool = False):
-        from infernux.engine.interaction import SelectionService, SelectionTarget
+    def _on_scene_view_picked(self, object_id: int, mode=0):
+        from infernux.engine.interaction import SelectionService
+        from infernux.lib import SceneManager
 
         selection = SelectionService.instance()
+        if mode and not object_id:
+            return
         with self.interaction_core.scene_objects.user_action("Select Scene Object"):
-            if ctrl and object_id:
-                selection.toggle(
-                    SelectionTarget.scene_object(object_id),
-                    owner_id="scene_view",
-                    record_history=True,
-                )
+            if mode:
+                hit = SceneManager.instance().find_runtime_object_by_id(object_id)
+                if hit is None:
+                    return
+                selection.modify_scene_pick(hit, mode)
             elif object_id:
-                selection.select(
-                    SelectionTarget.scene_object(object_id),
-                    owner_id="scene_view",
-                    record_history=True,
-                )
-            elif not ctrl:
+                selection.select_scene_object(object_id, owner_id="scene_view")
+            else:
                 selection.clear(reason="scene_pick_clear", record_history=True)
 
             primary = selection.snapshot.primary

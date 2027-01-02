@@ -184,6 +184,7 @@ class HierarchyPanel : public EditorPanel
 
     // ── Pending selection (deferred left-click) ──────────────────────
     uint64_t m_pendingSelectId = 0;
+    ImVec2 m_pressedRowMin{}, m_pressedRowMax{};
     uint64_t m_pendingSceneSelectWorldId = 0;
     uint64_t m_selectedSceneWorldId = 0;
     bool m_pendingCtrl = false;

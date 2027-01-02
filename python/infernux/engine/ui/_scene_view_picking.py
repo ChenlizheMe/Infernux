@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from infernux.engine.interaction.selection import ScenePickMode, scene_pick_root
 from infernux.lib import InxGUIContext
 from .theme import Theme
 from .viewport_utils import ViewportInfo
@@ -60,42 +61,6 @@ def _has_mesh_pick_geometry(object_id: int) -> bool:
     )
 
 
-def _hierarchy_pick_order(hits):
-    """Visit each hit tree breadth first, keeping unrelated roots in hit order."""
-    from infernux.lib import SceneManager
-
-    manager = SceneManager.instance()
-    roots, children, seen = [], {}, set()
-    for object_id in hits:
-        if object_id in seen:
-            continue
-        obj = manager.find_runtime_object_by_id(object_id)
-        # Follow only the paths under the cursor. A grouping parent can have
-        # no mesh of its own, and its other children can be far off screen.
-        while obj is not None and obj.id not in seen:
-            seen.add(obj.id)
-            parent = obj.get_parent()
-            if parent is None:
-                roots.append(obj.id)
-                break
-            children.setdefault(parent.id, []).append(obj)
-            obj = parent
-
-    order = []
-    for root in roots:
-        level = [root]
-        while level:
-            order.extend(level)
-            next_level = []
-            for parent_id in level:
-                siblings = children.get(parent_id, ())
-                if len(siblings) > 1:
-                    siblings.sort(key=lambda child: child.transform.get_sibling_index())
-                next_level.extend(child.id for child in siblings)
-            level = next_level
-    return order
-
-
 def _object_ray_depth(object_id: int, ray_origin, ray_direction) -> float:
     """Approximate pick depth as projection of the object origin onto the ray."""
     from infernux.lib import SceneManager
@@ -114,7 +79,7 @@ def _object_ray_depth(object_id: int, ray_origin, ray_direction) -> float:
 class _SelectionGesture:
     start: tuple[float, float]
     world_id: int
-    additive: bool
+    mode: ScenePickMode
     transient_token: str
     handle: int = 0
     dragging: bool = False
@@ -132,6 +97,11 @@ class _PickCycle:
     def matches(self, scope, point, revision):
         return (self.scope == scope and self.revision == revision
                 and abs(point[0] - self.point[0]) <= 3.0 and abs(point[1] - self.point[1]) <= 3.0)
+
+    def next_index(self, order):
+        # A changed object behind the current one must not restart the cycle.
+        end = self.index + 1
+        return end % len(order) if order[:end] == self.order[:end] else 0
 
 
 class SceneViewPickingMixin:
@@ -200,16 +170,21 @@ class SceneViewPickingMixin:
             self._selection_gesture = None
         self._pending_scene_pick = None
 
-    def _begin_scene_selection(self, ctx, point, handle=0):
+    def _scene_pick_mode(self, ctx):
+        if self._is_ctrl_down(ctx):
+            return ScenePickMode.TOGGLE
+        if ctx.is_key_down(_keys.KEY_LEFT_SHIFT) or ctx.is_key_down(_keys.KEY_RIGHT_SHIFT):
+            return ScenePickMode.EXTEND
+        return ScenePickMode.REPLACE
+
+    def _begin_scene_selection(self, point, mode, handle=0):
         from infernux.engine.interaction import TransientInteractionService
 
-        additive = (self._is_ctrl_down(ctx) or ctx.is_key_down(_keys.KEY_LEFT_SHIFT)
-                    or ctx.is_key_down(_keys.KEY_RIGHT_SHIFT))
         token = TransientInteractionService.instance().begin(
             self.window_id, self._cancel_scene_selection, kind="scene_selection",
             token_id=f"{self.window_id}:scene_selection",
         )
-        self._selection_gesture = _SelectionGesture(point, self.viewed_world_id, additive, token, handle)
+        self._selection_gesture = _SelectionGesture(point, self.viewed_world_id, mode, token, handle)
 
     def _handle_picking_and_selection(self, ctx, vp, gizmo_consumed, overlay_hovered,
                                       is_scene_hovered, play_border_clr):
@@ -218,8 +193,11 @@ class SceneViewPickingMixin:
             self._cancel_scene_selection()
             self._pick_cycle = None
         elif ctx.is_mouse_button_clicked(0):
+            # A new press owns the next selection, even if the previous GPU
+            # result arrives while a Hierarchy row is still held down.
+            self._pending_scene_pick = None
             if is_scene_hovered and not gizmo_consumed and not overlay_hovered:
-                self._begin_scene_selection(ctx, vp.mouse_local(ctx))
+                self._begin_scene_selection(vp.mouse_local(ctx), self._scene_pick_mode(ctx))
         else:
             self._poll_scene_object_pick()
 
@@ -260,9 +238,9 @@ class SceneViewPickingMixin:
         if not ctx.is_mouse_button_down(0):
             self._cancel_scene_selection()
             if gesture.dragging:
-                self._finalize_box_select(vp, x0, y0, x1, y1, gesture.additive)
+                self._finalize_box_select(vp, x0, y0, x1, y1, gesture.mode)
             else:
-                self._select_scene_point(vp, gesture.start, gesture.additive)
+                self._select_scene_point(vp, gesture.start, gesture.mode)
             return
 
         if gesture.dragging:
@@ -275,26 +253,24 @@ class SceneViewPickingMixin:
     def _pick_scope(self, width, height):
         return self.viewed_world_id, self.document_id, int(width), int(height)
 
-    def _select_scene_point(self, vp, point, additive):
+    def _select_scene_point(self, vp, point, mode=ScenePickMode.REPLACE):
         from infernux.engine.interaction import SelectionService
 
         scope = self._pick_scope(vp.width, vp.height)
         revision = SelectionService.instance().revision
         self._pending_scene_pick = None
         cycle = self._pick_cycle
-        if cycle and not cycle.matches(scope, point, revision):
+        if cycle and (mode or cycle.scope != scope or cycle.revision != revision):
             self._pick_cycle = None
 
         hits, precise = self._scene_point_hits(point, vp)
-        # Only a mesh bound or a GPU-only effect needs pixel confirmation.
-        # Resolve the visible hit before expanding parents so a late readback
-        # cannot replace the chosen group with its rendered child.
-        if not additive and not precise and self._engine:
+        # Modified clicks need the same visible surface as normal clicks.
+        if not precise and self._engine:
             request = self._engine.request_scene_object_pick(*point, vp.width, vp.height)
             if request > 0:
-                self._pending_scene_pick = request, revision, scope, point, hits
+                self._pending_scene_pick = request, revision, scope, point, hits, mode
                 return
-        self._publish_scene_pick(scope, point, hits, additive)
+        self._publish_scene_pick(scope, point, hits, mode)
 
     def _insert_ids_by_depth(self, base_ids, extra_ids, local_x, local_y, width, height):
         """Merge *extra_ids* into *base_ids* ordered by approximate ray depth."""
@@ -331,7 +307,7 @@ class SceneViewPickingMixin:
             return
         from infernux.engine.interaction import SelectionService
 
-        request, revision, scope, point, hits = self._pending_scene_pick
+        request, revision, scope, point, hits, mode = self._pending_scene_pick
         if (scope[:2] != (self.viewed_world_id, self.document_id)
                 or revision != SelectionService.instance().revision):
             self._pending_scene_pick = None
@@ -348,38 +324,58 @@ class SceneViewPickingMixin:
             if visible > 0:
                 hits = [visible, *(oid for oid in hits if oid != visible)]
             else:
-                # Empty pixels inside loose mesh bounds must not select the
-                # mesh's parent either. Collider-only hits remain selectable.
+                # A transparent pixel or a hole in GPU-only geometry is empty.
                 hits = [oid for oid in hits if not _has_mesh_pick_geometry(oid)]
         else:
             Debug.log_warning(f"Scene GPU picking failed: {result.get('error', status)}")
-        self._publish_scene_pick(scope, point, hits, False)
+        self._publish_scene_pick(scope, point, hits, mode)
 
-    def _publish_scene_pick(self, scope, point, hits, additive):
+    def _publish_scene_pick(self, scope, point, hits, mode):
         from infernux.engine.interaction import SelectionService
+        from infernux.lib import SceneManager
 
-        order = _hierarchy_pick_order(hits)
-        previous = self._pick_cycle
-        index = 0
-        if order and previous and order == previous.order:
-            index = (previous.index + 1) % len(order)
-        if self._on_object_picked:
-            self._on_object_picked(order[index] if order else 0, additive)
-        self._pick_cycle = (
-            _PickCycle(scope, point, hits, order, index, SelectionService.instance().revision)
-            if order else None
-        )
+        previous, self._pick_cycle = self._pick_cycle, None
+        if not self._on_object_picked:
+            return
+        if not hits or mode:
+            self._on_object_picked(hits[0] if hits else 0, mode)
+            return
 
-    def _finalize_box_select(self, vp, x0, y0, x1, y1, additive):
+        manager = SceneManager.instance()
+        live = [obj for oid in hits if (obj := manager.find_runtime_object_by_id(oid)) is not None]
+        if not live:
+            return
+        # Only the front surface can introduce a prefab root. Other hits
+        # stay in visual depth order, including siblings and nested meshes.
+        root = scene_pick_root(live[0]).id
+        order = [root, *(obj.id for obj in live if obj.id != root)]
+        selection = SelectionService.instance()
+        if previous and previous.hits[0] == hits[0]:
+            index = previous.next_index(order)
+        else:
+            index = int(root != live[0].id and selection.primary_scene_object_id() == root)
+        self._on_object_picked(order[index], mode)
+        self._pick_cycle = _PickCycle(scope, point, hits, order, index, selection.revision)
+
+    def _finalize_box_select(self, vp, x0, y0, x1, y1, mode):
         from infernux.engine.interaction import EditorInteractionCore
 
         self._pick_cycle = None
         ids = self._engine.pick_scene_objects_in_rect(x0, y0, x1, y1, vp.width, vp.height)
-        if not ids and additive:
+        if not ids and mode:
             return
         core = EditorInteractionCore.instance()
         with core.scene_objects.user_action("Box Select GameObjects"):
-            changed = core.selection.box_select_scene_objects(ids, additive=additive, owner_id="scene_view")
+            if mode == ScenePickMode.TOGGLE:
+                excluded = set(ids)
+                current = core.selection.scene_object_ids()
+                changed = core.selection.replace_scene_objects(
+                    (oid for oid in current if oid not in excluded),
+                    primary_object_id=core.selection.primary_scene_object_id(), owner_id="scene_view",
+                )
+            else:
+                changed = core.selection.box_select_scene_objects(
+                    ids, additive=mode == ScenePickMode.EXTEND, owner_id="scene_view")
             primary = core.selection.snapshot.primary
             if changed and primary is not None:
                 core.navigation.reveal(primary, record_history=True, activate_panel=False)
@@ -422,7 +418,7 @@ class SceneViewPickingMixin:
 
         # Particle output may have been discovered only by the previous GPU
         # pick. Keep that hit in the cycle even when a mesh now covers it.
-        if self._pick_cycle:
+        if self._pick_cycle and self._pick_cycle.point == point:
             sticky = [oid for oid in self._pick_cycle.hits
                       if oid not in candidates and _owns_particle_system(oid)]
             if sticky:

@@ -94,11 +94,14 @@ def _drag_prefab(editor, project):
     yield from drag(f"hierarchy.object.{parent.id}", other, parent.get_children)
 
 
-def _marquee(native):
+def _marquee(editor, project):
     from infernux.engine.interaction import SelectionService, TransientInteractionService
+    from infernux.engine.prefab_manager import instantiate_prefab, save_prefab
     from infernux.engine.undo import UndoManager
-    from infernux.lib import PrimitiveType, SceneManager, Vector3, get_gui_semantic_snapshot
+    from infernux.lib import AssetRegistry, PrimitiveType, SceneManager, Vector3, get_gui_semantic_snapshot
 
+    native = editor.engine._engine
+    inspector = editor.inspector_panel
     yield from range(4)
     native.select_docked_window("scene_view")
     for _ in range(120):
@@ -156,6 +159,8 @@ def _marquee(native):
             yield from range(2)
         actual = set(selection.scene_object_ids())
         assert actual == expected, (start, end, modifier, actual, expected)
+        assert inspector.get_selected_object_id() == selection.primary_scene_object_id()
+        assert inspector.is_multi_selection() == (len(expected) > 1)
         assert not TransientInteractionService.instance().can_cancel
 
     a, b = (0.14, 0.58), (0.58, 0.82)
@@ -168,15 +173,19 @@ def _marquee(native):
     undo.redo()
     assert set(selection.scene_object_ids()) == {first, second}
     yield from gesture((0.78, 0.7), None, {third})
-    yield from gesture(b, a, {first, second, third}, modifier=224)
+    yield from gesture(b, a, {first, second, third}, modifier=225)
+    yield from gesture(b, a, {third}, modifier=224)
+    yield from gesture((0.25, 0.7), None, {first, third}, modifier=225)
+    yield from gesture((0.78, 0.7), None, {first, third}, modifier=225)
+    assert selection.primary_scene_object_id() == third
+    yield from gesture((0.78, 0.7), None, {first}, modifier=224)
     yield from gesture(a, None, set())
     yield from gesture(b, a, {first, second})
     yield from gesture((0.77, 0.69), (0.91, 0.84), {first, second}, cancel=True)
     yield from gesture((0.77, 0.69), (0.91, 0.84), {first, second, third}, modifier=225)
     yield from gesture((0.08, 0.12), (0.18, 0.25), set())
 
-    # D occludes C. A and B have no geometry, and their gizmos appear
-    # directly under the cursor once selected.
+    # D occludes C. Empty groups A and B do not intercept a Scene click.
     root = scene.create_game_object("A")
     group = scene.create_game_object("B")
     back = scene.find_by_id(cube("C", 0.65, depth=7))
@@ -186,14 +195,75 @@ def _marquee(native):
     back.set_parent(root)
     front.set_parent(group)
     yield from range(6)
-    for node in (root, group, back, front, root):
+    for node in (front, back, front):
         yield from gesture((0.65, 0.7), None, {node.id})
-    start = root.transform.position
-    yield from gesture((0.65, 0.7), (0.69, 0.74), {root.id})
-    assert (root.transform.position - start).magnitude > .001
+    start = front.transform.position
+    yield from gesture((0.65, 0.7), (0.69, 0.74), {front.id})
+    assert (front.transform.position - start).magnitude > .001
     undo.undo()
-    assert (root.transform.position - start).magnitude < .001
-    assert selection.primary_scene_object_id() == root.id
+    assert (front.transform.position - start).magnitude < .001
+    assert selection.primary_scene_object_id() == front.id
+
+    def click_row(obj, *, arrow=False, modifier=None):
+        yield from range(5)
+        target = next(t for t in get_gui_semantic_snapshot()["targets"]
+                      if t["semantic_id"] == f"hierarchy.object.{obj.id}" and t["visible"])
+        x, y = target["click_point"]
+        if arrow:
+            x = target["rect"][0] + target["rect"][3] * .4
+        native.queue_synthetic_mouse_motion_input(x, y, 0, 0)
+        if modifier:
+            native.queue_synthetic_key_input(modifier, True)
+        yield from range(3)
+        native.queue_synthetic_mouse_button_input(0, True, x, y)
+        yield from range(2)
+        native.queue_synthetic_mouse_button_input(0, False, x, y)
+        yield from range(4)
+        if modifier:
+            native.queue_synthetic_key_input(modifier, False)
+            yield from range(2)
+        assert inspector.get_selected_object_id() == selection.primary_scene_object_id()
+
+    yield from click_row(group, arrow=True)
+    assert group.id not in editor.hierarchy.get_expanded_object_ids()
+    assert inspector.get_selected_object_id() == front.id
+    yield from click_row(group, arrow=True)
+    assert group.id in editor.hierarchy.get_expanded_object_ids()
+    yield from click_row(group)
+    assert inspector.get_selected_object_id() == group.id
+    yield from click_row(back, modifier=225)
+    assert set(selection.scene_object_ids()) == {group.id, front.id, back.id}
+    assert inspector.get_selected_object_id() == back.id and inspector.is_multi_selection()
+    yield from click_row(front, modifier=224)
+    assert set(selection.scene_object_ids()) == {group.id, back.id}
+    yield from click_row(group)
+    assert selection.scene_object_ids() == (group.id,)
+    yield from gesture((0.25, 0.7), None, {first})
+    yield from gesture((0.65, 0.7), None, {front.id})
+
+    # The visible member of a linked instance selects the prefab first.
+    # Neither an intervening trigger nor the empty grouping parent is a surface.
+    asset = project / "Assets" / "Nested.prefab"
+    database = AssetRegistry.instance().get_asset_database()
+    source = scene.create_game_object("Prefab")
+    source.transform.position = Vector3(0, -100, 0)
+    child = scene.create_primitive(PrimitiveType.Cube, "Member")
+    child.set_parent(source)
+    child.transform.local_position = Vector3.zero()
+    assert save_prefab(source, str(asset), asset_database=database)
+    instance = instantiate_prefab(file_path=str(asset), scene=scene, asset_database=database)
+    ray = native.screen_to_world_ray(.35 * width, .7 * height, width, height)
+    instance.transform.position = Vector3(*(a + 6 * b for a, b in zip(ray[:3], ray[3:])))
+    volume = scene.create_game_object("Invisible")
+    volume.transform.position = Vector3(*(a + 4 * b for a, b in zip(ray[:3], ray[3:])))
+    volume.add_component("BoxCollider").is_trigger = True
+    member = instance.get_children()[0]
+    yield from range(6)
+    assert native.pick_scene_object_ids(.35 * width, .7 * height, width, height) == [member.id]
+    for obj in (instance, member, instance):
+        yield from gesture((.35, .7), None, {obj.id})
+    yield from click_row(member)
+    assert inspector.get_selected_object_id() == member.id
 
 
 def _run(project, scenario):
@@ -212,7 +282,7 @@ def _run(project, scenario):
         editor.run()
         native = editor.engine._engine
         set_gui_semantic_capture_enabled(True)
-        steps = _drag_prefab(editor, project) if scenario == "prefab" else _marquee(native)
+        steps = _drag_prefab(editor, project) if scenario == "prefab" else _marquee(editor, project)
         last_frame = -1
         failure = None
 

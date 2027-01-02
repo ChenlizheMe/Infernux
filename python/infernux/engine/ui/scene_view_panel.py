@@ -240,7 +240,7 @@ class SceneViewPanel(
             )
 
     def set_on_object_picked(self, callback):
-        """Set callback for scene object picking (receives object ID or 0)."""
+        """Set the viewport click handler (object ID or 0, ScenePickMode)."""
         self._on_object_picked = callback
 
     # ------------------------------------------------------------------

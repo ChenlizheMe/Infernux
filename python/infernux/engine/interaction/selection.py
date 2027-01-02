@@ -3,9 +3,26 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import IntEnum
 from typing import Callable, Iterable, Optional, Sequence
 
 from .descriptors import SelectionDomain, SelectionSnapshot, SelectionTarget
+
+
+class ScenePickMode(IntEnum):
+    REPLACE = 0
+    TOGGLE = 1
+    EXTEND = 2
+
+
+def scene_pick_root(obj):
+    """Only linked prefab members delegate a Scene click to their instance."""
+    root = obj
+    while obj is not None and obj.prefab_guid:
+        if obj.prefab_root:
+            root = obj
+        obj = obj.get_parent()
+    return root
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,6 +235,41 @@ class SelectionService:
             owner_id=owner_id,
             reason=reason,
             record_history=record_history,
+        )
+
+    def modify_scene_pick(self, hit, mode: ScenePickMode) -> bool:
+        """Apply a modified viewport click without cycling through occluded objects."""
+        from infernux.lib import SceneManager
+
+        ids = self.scene_object_ids()
+        primary = self.primary_scene_object_id()
+        root = scene_pick_root(hit)
+        if mode == ScenePickMode.TOGGLE:
+            # Clicking a member can deselect its selected prefab as a whole.
+            path = set()
+            node = hit
+            while node is not None:
+                path.add(node.id)
+                if root.prefab_root and node.id == root.id:
+                    break
+                node = node.get_parent()
+            if not path.isdisjoint(ids):
+                retained = tuple(oid for oid in ids if oid not in path)
+                return self.replace_scene_objects(
+                    retained, owner_id="scene_view",
+                    primary_object_id=primary if primary in retained else 0,
+                    anchor_object_id=self.snapshot.anchor.scene_object_id(),
+                )
+        elif primary == hit.id:
+            return self.replace_scene_objects((oid for oid in ids if oid != primary), owner_id="scene_view")
+
+        # Shift on a selected non-active item changes the pivot without
+        # dropping the rest. Within the active prefab, select the actual hit.
+        active = SceneManager.instance().find_runtime_object_by_id(primary) if primary else None
+        target = hit if active and scene_pick_root(active).id == root.id else root
+        return self.replace_scene_objects(
+            (*ids, target.id), owner_id="scene_view",
+            primary_object_id=target.id, anchor_object_id=target.id,
         )
 
     def range_select_scene_object(

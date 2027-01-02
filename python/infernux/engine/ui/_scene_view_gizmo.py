@@ -654,10 +654,11 @@ class SceneViewGizmoMixin:
 
             cycle = self._pick_cycle
             point = local_mx, local_my
-            if cycle and len(cycle.order) > 1 and cycle.matches(
+            pick_mode = self._scene_pick_mode(ctx)
+            if pick_mode or (cycle and len(cycle.order) > 1 and cycle.matches(
                 self._pick_scope(scene_w, scene_h), point, SelectionService.instance().revision
-            ):
-                self._begin_scene_selection(ctx, point, handle)
+            )):
+                self._begin_scene_selection(point, pick_mode, handle)
                 return True
             self._pick_cycle = None
             self._start_gizmo_drag(engine, handle, ctx, local_mx, local_my,
