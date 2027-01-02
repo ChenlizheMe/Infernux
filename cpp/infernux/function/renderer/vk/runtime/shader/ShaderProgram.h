@@ -126,6 +126,11 @@ class ShaderProgram
         return m_variantKey;
     }
 
+    [[nodiscard]] size_t GetVariantKeyHash() const noexcept
+    {
+        return m_variantKeyHash;
+    }
+
     [[nodiscard]] ShaderProgramDomain GetDomain() const noexcept
     {
         return m_domain;
@@ -278,6 +283,7 @@ class ShaderProgram
     VkDevice m_device = VK_NULL_HANDLE;
     std::string m_shaderId;
     ShaderProgramVariantKey m_variantKey;
+    size_t m_variantKeyHash = 0;
 
     static VkDescriptorSetLayout s_globalsDescSetLayout;
     static VkDescriptorSetLayout s_perViewDescSetLayout;

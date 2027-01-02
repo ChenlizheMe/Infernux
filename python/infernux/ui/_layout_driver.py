@@ -172,18 +172,24 @@ def rebuild_canvas(canvas, elements, width=None, height=None, *, force=False, me
     return changed
 
 
-def rebuild_world(frame, *, force=False, measure_text=None):
-    from .inx_ui_screen_component import InxUIScreenComponent
+def world_hierarchy(frame):
+    """Share one native branch observation between layout and retained draws."""
     root = frame.game_object
     if frame.__dict__.get('_layout_elements_owner') is not root:
         from infernux.lib._Infernux import _UIHierarchyDependencies
         frame.__dict__['_layout_hierarchy'] = _UIHierarchyDependencies(root)
         frame.__dict__['_layout_elements_owner'] = root
         frame.__dict__.pop('_layout_elements_topology', None)
-    hierarchy = frame.__dict__['_layout_hierarchy']
+    return frame.__dict__['_layout_hierarchy']
+
+
+def rebuild_world(frame, *, force=False, measure_text=None):
+    from .inx_ui_screen_component import InxUIScreenComponent
+    hierarchy = world_hierarchy(frame)
     policy, topology = hierarchy.poll(), hierarchy.topology_revision
     if frame.__dict__.get('_layout_elements_topology') != topology:
         elements = []
+        root = frame.game_object
         pending = [root]
         while pending:
             owner = pending.pop()

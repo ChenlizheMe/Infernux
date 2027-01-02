@@ -1530,6 +1530,14 @@ class Engine(RuntimeWorldHost):
             return []
         return list(self._engine.pick_scene_object_ids(screen_x, screen_y, viewport_width, viewport_height))
 
+    def pick_scene_objects_in_rect(self, x0, y0, x1, y1, viewport_width, viewport_height):
+        """Pick the viewed world's object centers using displayed Scene coordinates."""
+        from infernux.engine.runtime_screen_ui import world_ui_pick_ids
+
+        return self._engine.pick_scene_objects_in_rect(
+            x0, y0, x1, y1, viewport_width, viewport_height, world_ui_pick_ids(),
+        )
+
     def pick_scene_icon_object_ids(self, screen_x: float, screen_y: float, viewport_width: float, viewport_height: float):
         """Return component icon owners beneath a Scene-view pixel."""
         if self._engine is None:

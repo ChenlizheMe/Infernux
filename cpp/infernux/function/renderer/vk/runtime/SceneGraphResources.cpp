@@ -5,6 +5,7 @@
 #include "RenderWorld.h"
 #include "RendererSelection.h"
 #include "SceneDrawRouting.h"
+#include "SceneMaterialResourceVisits.h"
 #include "SceneRenderTarget.h"
 #include "SceneShadowMeshDemand.h"
 #include "ScriptableRenderContext.h"
@@ -21,6 +22,7 @@
 #include <function/resources/InxMaterial/InxMaterial.h>
 #include <functional>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace infernux
@@ -198,6 +200,10 @@ bool SceneRenderGraph::PrepareMeshPipelines()
             hints.push_back(source->CaptureRenderPublication());
         }
     }
+    InxVkCoreModular::PreparedMeshMaterials prepared;
+    if (stableWorldDraws && m_cachedMaterialResourceScan.valid)
+        prepared.reserve(m_cachedMaterialResourceScan.uniqueMaterials.size());
+    const auto &pipelineManager = core.GetMaterialPipelineManager();
     bool ready = true;
     const auto &draws = GetCachedDrawCalls();
     for (size_t passIndex = 0; passIndex < m_pythonGraphDesc.passes.size(); ++passIndex) {
@@ -220,7 +226,8 @@ bool SceneRenderGraph::PrepareMeshPipelines()
         if (shadow) {
             const auto &shadowDraws = HasCachedShadowDrawCalls() ? GetCachedShadowDrawCalls() : draws;
             ready &= core.PrepareShadowCasterPipelines(shadowDraws, command->queueMin, command->queueMax,
-                                                       rhi::ToVkFormat(contract.attachments.depthFormat));
+                                                       rhi::ToVkFormat(contract.attachments.depthFormat), prepared,
+                                                       passIndex + 1);
             continue;
         }
         const auto descriptor = m_pythonMaterialPasses.find(pass.name);
@@ -253,27 +260,39 @@ bool SceneRenderGraph::PrepareMeshPipelines()
                 overrideMaterial = assets.LoadAsset<InxMaterial>(command->overrideMaterial, ResourceType::Material);
         }
 
-        const auto prepareVariant = [&](const std::shared_ptr<InxMaterial> &material, bool visible) {
-            bool available = core.PrepareMeshPassPipeline(material, activeDescriptor, visible, command->materialFilter);
+        const auto prepareVariant = [&](const std::shared_ptr<InxMaterial> &material, bool visible,
+                                        InxVkCoreModular::PreparedMeshMaterial &entry) {
+            if (!entry.Resolve(core, material))
+                return true;
+            bool available = core.PrepareMeshPassPipeline(*material, *entry.forward, entry.hash, activeDescriptor,
+                                                          visible, command->materialFilter);
             if (hasDepthPrepass && material->GetRenderState().depthWriteEnable)
-                available &=
-                    core.PrepareMeshPassPipeline(material, depthPrepassDescriptor, visible, command->materialFilter);
+                available &= core.PrepareMeshPassPipeline(*material, *entry.forward, entry.hash, depthPrepassDescriptor,
+                                                          visible, command->materialFilter);
             return available;
         };
-        std::array<std::unordered_set<const InxMaterial *>, 2> tracked;
+        const InxMaterial *previousMaterial = nullptr;
+        InxVkCoreModular::PreparedMeshMaterial *previousEntry = nullptr;
         const auto prepare = [&](const std::shared_ptr<InxMaterial> &material, bool visible) {
-            if (material && tracked[visible].insert(material.get()).second) {
-                ready &= prepareVariant(material, visible);
-                // The dedicated sky draw cannot use a placeholder descriptor.
-                // Keep preparing only while its first texture is in flight.
-                // A failed import must not hold the view open indefinitely.
-                if (sky) {
-                    const auto &materials = core.GetMaterialPipelineManager();
-                    const auto &key = material->GetMaterialKey();
-                    if (materials.HasUnresolvedExplicitTextureProperties(key) &&
-                        materials.HasPendingTextureProperties(key))
-                        ready = false;
-                }
+            if (!material)
+                return;
+            if (previousMaterial != material.get()) {
+                previousMaterial = material.get();
+                previousEntry = &prepared[material];
+            }
+            auto &entry = *previousEntry;
+            if (entry.visited[visible] == passIndex + 1)
+                return;
+            entry.visited[visible] = passIndex + 1;
+            ready &= prepareVariant(material, visible, entry);
+            // The dedicated sky draw cannot use a placeholder descriptor.
+            // Keep preparing only while its first texture is in flight.
+            // A failed import must not hold the view open indefinitely.
+            if (sky) {
+                const auto &key = material->GetMaterialKey();
+                if (pipelineManager.HasUnresolvedExplicitTextureProperties(key) &&
+                    pipelineManager.HasPendingTextureProperties(key))
+                    ready = false;
             }
         };
         // A disabled pool can become an instanced batch on its first frame.
@@ -284,9 +303,10 @@ bool SceneRenderGraph::PrepareMeshPipelines()
                 if (!SceneDrawMatchesSource(material->GetRenderQueue(), material->GetPassTag(), command->queueMin,
                                             command->queueMax, command->passTag, false))
                     continue;
-                (void)prepareVariant(material, false);
+                InxVkCoreModular::PreparedMeshMaterial hint;
+                (void)prepareVariant(material, false, hint);
                 if (usesUnorderedVisible)
-                    (void)prepareVariant(material, true);
+                    (void)prepareVariant(material, true, hint);
             }
         }
         // Sky draws are appended by the view, outside the World's mesh list.
@@ -323,13 +343,14 @@ bool SceneRenderGraph::PrepareMeshPipelines()
     if (!m_worldUIDepthPipelinePasses.empty()) {
         const auto &depthDraws = stableWorldDraws ? m_appliedPlan->world->DrawCalls().drawCalls : draws;
         const auto *instances = !uploadingGeometry && meshes && meshes->active ? meshes : nullptr;
+        size_t visit = m_pythonGraphDesc.passes.size();
         for (const auto id : m_backend->viewGraph.CompiledPassOrder()) {
             const auto found = m_worldUIDepthPipelinePasses.find(id);
             if (found == m_worldUIDepthPipelinePasses.end())
                 continue;
             const auto &replay = found->second;
             const bool usesVisiblePrepass = replay.excludedObjectId == 0 && UsesUnorderedSceneMeshBatches(replay.draw);
-            std::array<std::unordered_set<const InxMaterial *>, 2> materials;
+            ++visit;
             for (const auto &draw : depthDraws) {
                 if ((!stableWorldDraws && !draw.frustumVisible) || draw.objectId == replay.excludedObjectId ||
                     DrawSetForDomain(draw.identity.domain) != RenderDrawSet::Scene)
@@ -339,12 +360,20 @@ bool SceneRenderGraph::PrepareMeshPipelines()
                     !SceneDrawMatchesSource(material->GetRenderQueue(), material->GetPassTag(), replay.draw.queueMin,
                                             replay.draw.queueMax, replay.draw.passTag, false))
                     continue;
-                if (materials[0].insert(material.get()).second)
-                    ready &= core.PrepareMeshPassPipeline(material, replay.target, false, replay.draw.materialFilter);
-                if (usesVisiblePrepass && (uploadingGeometry || instances) &&
-                    materials[1].insert(material.get()).second) {
-                    ready &= core.PrepareMeshPassPipeline(material, replay.target, true, replay.draw.materialFilter);
-                }
+                // Both variants have the same eligibility in a replay. The
+                // visible variant remains conditional on its instance stream.
+                auto &entry = prepared[material];
+                if (entry.visited[0] == visit)
+                    continue;
+                entry.visited[0] = visit;
+                const auto prepareDepth = [&](bool visible) {
+                    if (auto *forward = entry.Resolve(core, material))
+                        ready &= core.PrepareMeshPassPipeline(*material, *forward, entry.hash, replay.target, visible,
+                                                              replay.draw.materialFilter);
+                };
+                prepareDepth(false);
+                if (usesVisiblePrepass && (uploadingGeometry || instances))
+                    prepareDepth(true);
             }
         }
     }
@@ -457,23 +486,26 @@ void SceneRenderGraph::RefreshMaterialTextureReads()
             }
         } else if (materialVersionsMatch) {
             const auto &viewDraws = GetCachedDrawCalls();
-            resourceDraws.reserve(m_cachedMaterialResourceScan.viewResourceDrawIndices.size());
-            for (const size_t idx : m_cachedMaterialResourceScan.viewResourceDrawIndices) {
-                if (idx < viewDraws.size() && viewDraws[idx].frustumVisible)
-                    resourceDraws.push_back(&viewDraws[idx]);
+            const auto &indices = m_cachedMaterialResourceScan.viewResourceDrawIndices;
+            SceneMaterialResourceVisits visits;
+            resourceDraws.reserve((std::min)(m_cachedMaterialResourceScan.uniqueMaterials.size(), indices.size()));
+            for (const size_t idx : indices) {
+                if (idx >= viewDraws.size())
+                    continue;
+                const auto &draw = viewDraws[idx];
+                if (draw.frustumVisible && draw.material && visits.For(*draw.material).IncludeDirect(draw))
+                    resourceDraws.push_back(&draw);
             }
             reusedCachedResourceDraws = true;
         }
     }
 
     if (!reusedCachedResourceDraws) {
-        std::unordered_set<const InxMaterial *> seenUniqueMats;
+        SceneMaterialResourceVisits visits;
         std::vector<std::shared_ptr<InxMaterial>> uniqueMats;
         std::vector<size_t> viewResourceIndices;
         bool sawParameterBuffers = false;
         bool sawShadowMaterialResources = false;
-        const InxMaterial *lastPreparedMat = nullptr;
-        bool lastMatHasResources = false;
         // World draw metadata is camera-independent. Only the submitted list
         // owns this view's layer filtering and its appended skybox draws.
         const auto &scanDraws = GetCachedDrawCalls();
@@ -481,52 +513,54 @@ void SceneRenderGraph::RefreshMaterialTextureReads()
             const auto &draw = scanDraws[drawIdx];
             if (!hasStableWorldPlan && !draw.frustumVisible)
                 continue;
-            const InxMaterial *matPtr = draw.material.get();
-            if (matPtr != lastPreparedMat) {
-                m_backend->vkCore->PrepareMaterialTextureAssets(draw.material);
-                if (matPtr && seenUniqueMats.insert(matPtr).second)
-                    uniqueMats.push_back(draw.material);
-                lastPreparedMat = matPtr;
-                lastMatHasResources = matPtr && (!matPtr->GetRenderTextures().empty() || !matPtr->GetBuffers().empty());
-            }
             const bool hasRendererBuffers = draw.parameterBlock && !draw.parameterBlock->buffers.empty();
             sawParameterBuffers |= hasRendererBuffers;
-            if (hasStableWorldPlan && lastMatHasResources)
+            if (!draw.material)
+                continue;
+            auto &entry = visits.For(*draw.material);
+            if (!entry.prepared) {
+                m_backend->vkCore->PrepareMaterialTextureAssets(draw.material);
+                entry.prepared = true;
+                if (hasStableWorldPlan)
+                    uniqueMats.push_back(draw.material);
+            }
+            const bool hasResources =
+                !draw.material->GetRenderTextures().empty() || !draw.material->GetBuffers().empty();
+            // Keep every candidate index. Visibility can change without a
+            // material revision, so only compact the current frame's reads.
+            if (hasStableWorldPlan && hasResources)
                 viewResourceIndices.push_back(drawIdx);
-            if (draw.frustumVisible && (lastMatHasResources || hasRendererBuffers))
+            if ((hasResources || hasRendererBuffers) && entry.IncludeDirect(draw))
                 resourceDraws.push_back(&draw);
         }
         if (hasStableWorldPlan) {
-            const InxMaterial *lastShadowMat = nullptr;
-            bool lastShadowHasRes = false;
             for (const auto &draw : GetCachedShadowDrawCalls()) {
                 if (!draw.castsShadows)
                     continue;
                 if (draw.parameterBlock && !draw.parameterBlock->buffers.empty())
                     sawParameterBuffers = true;
-                const InxMaterial *matPtr = draw.material.get();
-                if (matPtr && matPtr != lastShadowMat) {
-                    lastShadowMat = matPtr;
-                    lastShadowHasRes = false;
-                    if (!matPtr->GetRenderTextures().empty() || !matPtr->GetBuffers().empty()) {
-                        const auto *material = m_backend->vkCore->ResolveMeshMaterial(draw.material);
-                        const auto program = material ? material->shaderArtifact : nullptr;
-                        if (program) {
-                            const auto readsResource = [&](const auto &resource) {
-                                return SceneMaterialPassReadsResource(*program, ShaderCompileTarget::Shadow,
-                                                                      ShaderCodeTarget::SpirV, resource.first);
-                            };
-                            lastShadowHasRes =
-                                std::any_of(matPtr->GetRenderTextures().begin(), matPtr->GetRenderTextures().end(),
-                                            readsResource) ||
-                                std::any_of(matPtr->GetBuffers().begin(), matPtr->GetBuffers().end(), readsResource);
-                        }
-                    }
-                    if (seenUniqueMats.insert(matPtr).second)
-                        uniqueMats.push_back(draw.material);
-                }
-                if (matPtr && lastShadowHasRes)
-                    sawShadowMaterialResources = true;
+                if (!draw.material)
+                    continue;
+                auto &entry = visits.For(*draw.material);
+                if (entry.shadowChecked)
+                    continue;
+                entry.shadowChecked = true;
+                if (!entry.prepared)
+                    uniqueMats.push_back(draw.material);
+                // This is only a negative cache. Once a pass scan is needed,
+                // leave reflection and binding preparation to that scan.
+                const auto &textures = draw.material->GetRenderTextures();
+                const auto &buffers = draw.material->GetBuffers();
+                if (sawParameterBuffers || sawShadowMaterialResources || (textures.empty() && buffers.empty()))
+                    continue;
+                const auto *material = m_backend->vkCore->ResolveMeshMaterial(draw.material);
+                const auto program = material ? material->shaderArtifact : nullptr;
+                const auto readsResource = [&](const auto &resource) {
+                    return SceneMaterialPassReadsResource(*program, ShaderCompileTarget::Shadow,
+                                                          ShaderCodeTarget::SpirV, resource.first);
+                };
+                sawShadowMaterialResources = !program || std::any_of(textures.begin(), textures.end(), readsResource) ||
+                                             std::any_of(buffers.begin(), buffers.end(), readsResource);
             }
             m_cachedMaterialResourceScan.worldId = m_appliedPlan->world->WorldId();
             m_cachedMaterialResourceScan.structuralRevision = m_appliedPlan->world->StructuralRevision();
@@ -564,7 +598,8 @@ void SceneRenderGraph::RefreshMaterialTextureReads()
     for (const auto &pass : m_pythonGraphDesc.passes) {
         const auto *command = pass.PrimaryCommand();
         if (command && command->type == GraphCommandType::DrawShadowCasters) {
-            if (reusedCachedResourceDraws && !m_cachedMaterialResourceScan.hasShadowMaterialResources)
+            if (hasStableWorldPlan && !m_cachedMaterialResourceScan.hasParameterBuffers &&
+                !m_cachedMaterialResourceScan.hasShadowMaterialResources)
                 continue;
             const auto &shadowViews = m_viewLighting.Lights().GetShadowFrame().views;
             if (shadowViews.empty())
@@ -577,14 +612,13 @@ void SceneRenderGraph::RefreshMaterialTextureReads()
                 if (draw.castsShadows && (draw.layerMask & shadowLayers) && draw.material) {
                     const bool hasParameterBuffers = draw.parameterBlock && !draw.parameterBlock->buffers.empty();
                     if (draw.material->GetRenderQueue() < command->queueMin ||
-                        draw.material->GetRenderQueue() > command->queueMax ||
-                        (!hasParameterBuffers && !shadowMaterials.insert(draw.material.get()).second))
+                        draw.material->GetRenderQueue() > command->queueMax)
                         continue;
                     const auto &textures = draw.material->GetRenderTextures();
                     const auto &buffers = draw.material->GetBuffers();
-                    if (textures.empty() && buffers.empty() && !hasParameterBuffers) {
+                    if (!hasParameterBuffers &&
+                        ((textures.empty() && buffers.empty()) || !shadowMaterials.insert(draw.material.get()).second))
                         continue;
-                    }
                     const auto *material = m_backend->vkCore->ResolveMeshMaterial(draw.material);
                     const auto program = material ? material->shaderArtifact : nullptr;
                     if (!program)
@@ -638,6 +672,7 @@ void SceneRenderGraph::RefreshMaterialTextureReads()
         const int minimum = skybox ? EngineConfig::Get().skyboxQueue : command->queueMin;
         const int maximum = skybox ? minimum : command->queueMax;
         const auto drawSet = skybox ? RenderDrawSet::Skybox : RenderDrawSet::Scene;
+        std::unordered_set<const InxMaterial *> visitedMaterials;
         const auto visit = [&](const DrawCall &draw, bool indirect = false) {
             if (!indirect && (!draw.frustumVisible || DrawSetForDomain(draw.identity.domain) != drawSet))
                 return;
@@ -654,6 +689,11 @@ void SceneRenderGraph::RefreshMaterialTextureReads()
             const auto &source = draw.material ? draw.material : material;
             if (!skybox && !SceneDrawMatchesSource(source->GetRenderQueue(), source->GetPassTag(), minimum, maximum,
                                                    command->passTag, overrideMaterial != nullptr))
+                return;
+            // Direct draws and indirect heads can reference the same immutable
+            // material hundreds of times. Only renderer buffers vary per draw.
+            // Apply the source filter first, since several sources can use one override.
+            if (!hasParameterBuffers && !visitedMaterials.insert(material.get()).second)
                 return;
             if (command->materialFilter != GraphMaterialFilter::All) {
                 const auto *committed = m_backend->vkCore->ResolveMeshMaterial(material);
@@ -702,6 +742,18 @@ void SceneRenderGraph::RefreshMaterialTextureReads()
     });
     bufferReads.erase(std::unique(bufferReads.begin(), bufferReads.end()), bufferReads.end());
     const bool bufferSourcesChanged = bufferReads != m_materialBufferReads;
+    // Frozen material buffers change owner whenever a new value is published.
+    // The sorted pass slots still identify the same graph reads. Require a
+    // rebind before drawing, even if two passes merely exchanged buffers.
+    // RebindImportedBuffers checks storage layout, aliases and queue ownership.
+    if (bufferSourcesChanged && m_graphBuilt && !m_needsRebuild && reads == m_materialTextureReads &&
+        std::equal(bufferReads.begin(), bufferReads.end(), m_materialBufferReads.begin(), m_materialBufferReads.end(),
+                   [](const auto &a, const auto &b) { return a.passName == b.passName; })) {
+        m_materialBufferReads = std::move(bufferReads);
+        m_graphBuilt = false;
+        ++m_resourceAccessRevision;
+        return;
+    }
     if (reads != m_materialTextureReads || bufferSourcesChanged) {
         // A pending asset can leave the old compiled graph in service. It can
         // keep running only while it covers every current sampled allocation.
@@ -735,7 +787,8 @@ rhi::QueueRole SceneRenderGraph::GraphBufferWriter(const rhi::ComputeBufferAlloc
 
 void SceneRenderGraph::BackendState::DeclareMaterialBufferReads(vk::PassBuilder &builder, const std::string &passName)
 {
-    for (const auto &read : owner.m_materialBufferReads) {
+    for (size_t index = 0; index < owner.m_materialBufferReads.size(); ++index) {
+        const auto &read = owner.m_materialBufferReads[index];
         if (read.passName != passName)
             continue;
         const auto &allocation = owner.m_computeBufferReads.at(read.buffer.get());
@@ -743,7 +796,7 @@ void SceneRenderGraph::BackendState::DeclareMaterialBufferReads(vk::PassBuilder 
             builder.ImportBuffer("__MaterialBuffer/" + passName, allocation->GetBuffer(), allocation->GetByteSize());
         if (!handle.IsValid())
             throw std::runtime_error("Material storage buffer could not be imported into the render graph");
-        materialBufferImports.emplace_back(handle, read.buffer.get());
+        materialBufferImports.emplace_back(handle, index);
         graphBindings->SetResourceInitialState(handle, rhi::TextureLayout::Undefined, rhi::Access::MemoryWrite,
                                                rhi::PipelineStage::AllCommands, GraphBufferWriter(*allocation));
         builder.ReadStorageBuffer(handle, rhi::PipelineStage::AllGraphics);
@@ -823,8 +876,8 @@ bool SceneRenderGraph::RefreshComputeBufferBindings(bool &prepared)
         const auto owner = ResolveGraphBufferOwner(m_pythonGraphDesc.buffers[index]);
         bind(handle, *owner, owner->GetAllocation()->IsGraphWritable() && !owner->IsFrozen());
     }
-    for (const auto &[handle, owner] : m_backend->materialBufferImports)
-        bind(handle, *owner, false);
+    for (const auto &[handle, index] : m_backend->materialBufferImports)
+        bind(handle, *m_materialBufferReads[index].buffer, false);
     m_graphBuilt = m_backend->graphBindings->RebindImportedBuffers(bindings);
     m_needsRebuild = !m_graphBuilt;
     return true;

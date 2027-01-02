@@ -400,7 +400,11 @@ struct InxPhyGpuStateHandoff
     std::vector<WorldClockSeed> worldClocks{};
     std::shared_ptr<const std::vector<ModelWords>> sharedConvexSource{};
     std::shared_ptr<rhi::ComputeBuffer> sharedConvexModel{};
-    std::unordered_map<std::string, std::shared_ptr<rhi::ComputeBuffer>> reusableScratchPorts{};
+    using ScratchPorts = std::vector<std::pair<std::string, std::shared_ptr<rhi::ComputeBuffer>>>;
+    std::shared_ptr<const ScratchPorts> reusableScratchPorts{};
+    // Indexed by AVBD color. Only the single-world uniforms are independent of model size.
+    using SingleWorldAvbdColors = std::vector<std::shared_ptr<rhi::ComputeBuffer>>;
+    SingleWorldAvbdColors singleWorldAvbdColors{};
 };
 
 /// Resident state and fixed-step work for worlds that share one compiled model.
@@ -464,7 +468,6 @@ class InxPhyGpuStep
                                                                 std::vector<rhi::ComputeBufferUpdate> uploads) const;
 
     void PrepareSceneFixedPipelines() const;
-    void PrepareInitialFixedBlock(bool hasCommands, bool reportContacts) const;
 
     /// The ordered snapshot holds qpos, qvel, clocks and, with contact response, a uint32 status per world.
     [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
@@ -496,7 +499,8 @@ class InxPhyGpuStep
     /// A reporting step appends device counts to its receipt. Publish the
     /// accepted records in substep/world order through one host readback.
     [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
-    PrepareContactReports(const std::vector<uint32_t> &acceptedCounts, uint32_t inlineCount) const;
+    PrepareContactReports(const std::vector<uint32_t> &acceptedCounts, uint32_t inlineCount,
+                          uint64_t inlineBytes) const;
     [[nodiscard]] std::shared_ptr<rhi::PreparedComputeBatch>
     ReadSingleSliceContactReports(uint32_t count, rhi::ComputeReadback &prefix,
                                   std::vector<InxPhyGpuContactReport> &reports) const;
@@ -504,13 +508,13 @@ class InxPhyGpuStep
     {
         return bool(m_reports.records);
     }
-    void SeedContactReadback(uint64_t previousRecords) noexcept
+    void SeedContactReadback(uint64_t previousRecords, uint64_t addedBodies) noexcept
     {
         // Only predict the first transfer. Each step still validates the real count
         // and reads any outstanding records from its own device storage.
         const bool singleSlice = m_reports.countsBytes == sizeof(uint32_t);
-        m_contactReadbackPrefix.Observe(previousRecords,
-                                        singleSlice ? m_reports.capacity : InlineContactReportCapacity);
+        m_contactReadbackPrefix.Seed(previousRecords, singleSlice ? m_reports.capacity : InlineContactReportCapacity,
+                                     addedBodies);
     }
     [[nodiscard]] uint32_t ContactReportFilterWordsPerWorld() const noexcept
     {
@@ -560,7 +564,19 @@ class InxPhyGpuStep
     {
         return m_convexModelBuffer ? m_convexModelBuffer->Freeze() : nullptr;
     }
-    void CollectReusableScratchPorts(std::unordered_map<std::string, std::shared_ptr<rhi::ComputeBuffer>> &out) const;
+    [[nodiscard]] const std::shared_ptr<const InxPhyGpuStateHandoff::ScratchPorts> &
+    ReusableScratchPorts() const noexcept
+    {
+        return m_reusableScratchPorts;
+    }
+    [[nodiscard]] InxPhyGpuStateHandoff::SingleWorldAvbdColors FrozenSingleWorldAvbdColors() const
+    {
+        InxPhyGpuStateHandoff::SingleWorldAvbdColors colors;
+        colors.reserve(m_singleWorldAvbdColors.size());
+        for (const auto &buffer : m_singleWorldAvbdColors)
+            colors.push_back(buffer->Freeze());
+        return colors;
+    }
 
     [[nodiscard]] PhysicsGpuJointMotionRead PrepareJointMotion(const PhysicsGpuPoseSource &source,
                                                                const std::vector<uint32_t> &rows, bool readback) const;
@@ -788,7 +804,8 @@ class InxPhyGpuStep
     FixedInputs m_fixedInputs;
     std::shared_ptr<const std::vector<ModelWords>> m_sharedConvexSource;
     std::shared_ptr<rhi::ComputeBuffer> m_convexModelBuffer;
-    std::vector<std::pair<std::string, std::shared_ptr<rhi::ComputeBuffer>>> m_reusableScratchPorts;
+    std::shared_ptr<const InxPhyGpuStateHandoff::ScratchPorts> m_reusableScratchPorts;
+    InxPhyGpuStateHandoff::SingleWorldAvbdColors m_singleWorldAvbdColors;
     ModelDimensions m_dimensions{};
     ShaderCodeTarget m_shaderTarget{ShaderCodeTarget::SpirV};
     mutable std::unordered_map<uint64_t, VramSnapshotTemplate> m_vramSnapshots;

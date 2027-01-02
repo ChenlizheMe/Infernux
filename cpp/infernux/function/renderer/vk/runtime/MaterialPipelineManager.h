@@ -172,7 +172,8 @@ class MaterialPipelineManager
     /**
      * @brief Get pipeline by hash (for caching)
      */
-    [[nodiscard]] bool PrepareScenePassPipeline(const InxMaterial &material, const ShaderProgramPublication &program,
+    [[nodiscard]] bool PrepareScenePassPipeline(const InxMaterial &material, size_t materialHash,
+                                                const ShaderProgramPublication &program,
                                                 const MaterialPassPipelineDescriptor &pass);
     void WaitAndPublishPreparedScenePipelines();
     VkPipeline GetCachedPipeline(size_t pipelineHash) const;
@@ -181,7 +182,7 @@ class MaterialPipelineManager
      * @brief Update material UBO with current property values
      */
     bool UpdateMaterialProperties(const std::string &materialName, const InxMaterial &material);
-    bool RefreshMaterialBindings(const InxMaterial &material);
+    bool RefreshMaterialBindings(const InxMaterial &material, MaterialRenderData &forward);
 
     [[nodiscard]] bool HasPendingTextureProperties(const std::string &materialName) const
     {
@@ -392,7 +393,7 @@ class MaterialPipelineManager
     [[nodiscard]] static bool IsMaterialDescriptorSetCompatible(const ShaderProgram &forward,
                                                                 const ShaderProgram &pass);
     [[nodiscard]] static size_t FoldPassPipelineHash(size_t baseHash, const MaterialPassPipelineDescriptor &pipeline,
-                                                     const ShaderProgramVariantKey &programKey);
+                                                     size_t programHash);
     void RemovePassRenderData(const std::string &materialKey);
     void RemoveAllPassRenderData();
     void RetirePipelineIfUnreferenced(VkPipeline pipeline, bool forceDestroy = false);

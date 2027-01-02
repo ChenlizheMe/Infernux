@@ -482,6 +482,12 @@ if(INFERNUX_BUILD_TESTS)
     target_link_libraries(infernux_capture_service_tests PRIVATE infernux_runtime_test_support)
     add_test(NAME infernux.capture_service COMMAND infernux_capture_service_tests)
 
+    infernux_add_native_test(infernux_rigid_model_tests
+        tests/native/InxPhyGpuModelTests.cpp
+        cpp/infernux/function/scene/physics/inxphygpu/InxPhyGpuModel.cpp
+    )
+    add_test(NAME infernux.rigid_model COMMAND infernux_rigid_model_tests)
+
     infernux_add_native_test(infernux_compute_resource_lifetime_tests tests/native/ComputeResourceLifetimeTests.cpp)
     target_link_libraries(infernux_compute_resource_lifetime_tests PRIVATE InfernuxRenderCore)
     add_test(NAME infernux.compute_resource_lifetime COMMAND infernux_compute_resource_lifetime_tests)

@@ -11,7 +11,8 @@ import pytest
 from infernux.components import ParticleSystem
 from infernux.components.builtin import Camera
 from infernux.engine.interaction import EditorInteractionCore
-from infernux.engine.ui.core_panel_interactions import scene_view_panel_interaction
+from infernux.engine.interaction.selection import ScenePickMode
+from infernux.engine.ui.core_panel_interactions import hierarchy_panel_interaction, scene_view_panel_interaction
 from infernux.engine.ui.scene_view_panel import SceneViewPanel, TOOL_SCALE
 from infernux.engine.undo import UndoManager
 from infernux.lib import InputManager, SceneManager, Vector3
@@ -44,6 +45,7 @@ def viewport(engine, scene):
     core = EditorInteractionCore()
     undo = UndoManager(core.action_journal)
     panel = SceneViewPanel(engine=_NativeViewportHost(engine))
+    core.panels.register_type("hierarchy", hierarchy_panel_interaction(core.scene_objects))
     core.panels.register_type("scene_view", scene_view_panel_interaction(core.scene_objects))
     core.panels.bind_view("scene_view", "scene_view", panel)
     core.focus.activate_panel("scene_view", view_id="scene_view", record_history=False)
@@ -54,6 +56,85 @@ def viewport(engine, scene):
         panel.on_disable()
         core.shutdown()
         UndoManager._instance = previous_undo
+
+
+def test_point_pick_cycles_visible_surfaces_and_only_the_front_prefab_root(viewport):
+    panel, core, _, scene = viewport
+    a, b, c, d, off_ray = [scene.create_game_object(name) for name in "ABCDE"]
+    b.set_parent(a)
+    off_ray.set_parent(a)
+    c.set_parent(a)
+    d.set_parent(b)
+    c.add_component("MeshRenderer")
+    d.add_component("MeshRenderer")
+
+    # Empty grouping nodes must never displace the visible surface.
+    host = panel._engine
+    host.pick_scene_icon_object_ids = lambda *_: ()
+    host.pick_scene_object_ids = lambda *_: [c.id, d.id]
+    host.screen_to_world_ray = lambda *_: None
+    host.request_scene_object_pick = lambda *_: 1
+    host.query_scene_object_pick = lambda _: {"status": "completed", "object_id": d.id}
+    vp = SimpleNamespace(width=800, height=600)
+    picked = []
+    def publish(oid, mode):
+        picked.append((oid, mode))
+        if mode == ScenePickMode.REPLACE:
+            core.selection.select_scene_object(oid, owner_id="scene_view")
+
+    panel.set_on_object_picked(publish)
+
+    def click(expected, x=40, mode=ScenePickMode.REPLACE):
+        panel._select_scene_point(vp, (x, 30), mode)
+        assert not picked
+        panel._poll_scene_object_pick()
+        assert picked.pop() == (expected.id if expected else 0, mode)
+
+    click(d)
+    click(c, x=50)
+    click(d)
+    a.prefab_guid = b.prefab_guid = d.prefab_guid = "prefab"
+    a.prefab_root = True
+    core.selection.clear()
+    for expected in (a, d, c, a):
+        click(expected)
+
+    # Choosing the root via the tree lets the next Scene click enter it.
+    core.selection.select_scene_object(a.id, owner_id="hierarchy")
+    click(d)
+    click(d, mode=ScenePickMode.TOGGLE)
+    click(d, mode=ScenePickMode.EXTEND)
+    click(a)
+
+    panel._select_scene_point(vp, (100, 30))
+    core.selection.select_scene_object(off_ray.id, owner_id="scene_view", record_history=False)
+    panel._poll_scene_object_pick()
+    assert not picked
+
+    # An empty pixel through an oversized mesh bound must also miss its parent.
+    host.query_scene_object_pick = lambda _: {"status": "completed", "object_id": 0}
+    click(None, x=100)
+
+
+def test_modified_picks_preserve_active_object_and_prefab_membership(viewport):
+    _, core, _, scene = viewport
+    root, child, other = [scene.create_game_object(name) for name in ("Root", "Child", "Other")]
+    child.set_parent(root)
+    root.prefab_guid = child.prefab_guid = "prefab"
+    root.prefab_root = True
+    selection = core.selection
+    selection.select_scene_object(other.id, owner_id="hierarchy")
+    selection.modify_scene_pick(child, ScenePickMode.EXTEND)
+    assert selection.scene_object_ids() == (other.id, root.id)
+    selection.modify_scene_pick(child, ScenePickMode.EXTEND)
+    assert selection.primary_scene_object_id() == child.id
+    selection.modify_scene_pick(other, ScenePickMode.EXTEND)
+    assert selection.scene_object_ids() == (other.id, root.id, child.id)
+    assert selection.primary_scene_object_id() == other.id
+    selection.modify_scene_pick(child, ScenePickMode.TOGGLE)
+    assert selection.scene_object_ids() == (other.id,)
+    selection.modify_scene_pick(other, ScenePickMode.EXTEND)
+    assert not selection.scene_object_ids()
 
 
 def _begin_scale(viewport, scale, space, handle):

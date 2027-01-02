@@ -230,18 +230,20 @@ def wire_hierarchy_callbacks(bs: EditorBootstrap) -> None:
                 "parent_id": resolved_parent_id,
             }
         if command_id in {"scene.instantiate_prefab", "scene.create_model"}:
-            parts = value.rsplit("\t", 2)
-            if len(parts) != 3:
+            parts = value.rsplit("\t", 3)
+            if len(parts) not in (3, 4):
                 return {}
-            reference, parent_id, guid_flag = parts
+            reference, parent_id, guid_flag = parts[:3]
             try:
                 resolved_parent_id = int(parent_id or 0)
+                world_id = int(parts[3]) if len(parts) == 4 else 0
             except ValueError:
                 return {}
             return {
                 "reference": reference.strip(),
                 "parent_id": resolved_parent_id,
                 "is_guid": guid_flag == "1",
+                "world_id": world_id,
             }
         if command_id == "scene.rename_object":
             object_id, separator, new_name = value.partition("\t")

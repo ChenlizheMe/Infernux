@@ -5,8 +5,8 @@
 #include <function/renderer/RenderGraphRegionCopy.h>
 #include <function/renderer/RenderGraphWork.h>
 #include <function/renderer/RhiRenderGraph.h>
-#include <function/renderer/SceneRenderGraph.h>
 #include <function/renderer/SceneDepthResolver.h>
+#include <function/renderer/SceneRenderGraph.h>
 #include <function/renderer/TextureRegionRenderer.h>
 #include <function/renderer/particle/ParticleGpuRenderer.h>
 #include <function/renderer/particle/ParticleViewGraph.h>
@@ -15,10 +15,10 @@
 #include <function/renderer/rhi/RhiComputeKernel.h>
 #include <function/renderer/rhi/RhiRenderTexture.h>
 #include <function/renderer/shader/BuiltinSceneProgram.h>
-#include <function/renderer/vk/VulkanGraphBindings.h>
 #include <function/renderer/vk/RhiVulkanTypes.h>
 #include <function/renderer/vk/VkDeviceContext.h>
 #include <function/renderer/vk/VulkanComputeQueue.h>
+#include <function/renderer/vk/VulkanGraphBindings.h>
 #include <function/renderer/vk/VulkanQueueManager.h>
 #include <function/renderer/vk/VulkanRhiDevice.h>
 #include <function/resources/InxMaterial/InxMaterial.h>
@@ -66,7 +66,8 @@ static void CheckViewportCopyAfterMove(rhi::Device &device)
     assert(device.GetTextureDesc(first->ColorAttachment().GetTexture(), localColor));
     assert(device.GetTextureDesc(target->ColorAttachment().GetTexture(), outputColor));
     assert(PrepareGraphViewportTransfer(viewport, rhi::TextureAspect::Color, GraphViewportCopyDirection::Restore,
-                                        localColor).overwritesDestination);
+                                        localColor)
+               .overwritesDestination);
     const auto read = GraphViewportCopyRegion(viewport, rhi::TextureAspect::Color, GraphViewportCopyDirection::Restore);
     assert(read.sourceX == 8 && read.sourceY == 12 && read.destinationX == 0 && read.destinationY == 0);
     assert(read.width == 32 && read.height == 24);
@@ -77,7 +78,8 @@ static void CheckViewportCopyAfterMove(rhi::Device &device)
     assert(write.destinationX == 16 && write.destinationY == 24 && write.sourceX == 0 && write.sourceY == 0);
     assert(write.width == read.width && write.height == read.height);
     assert(!PrepareGraphViewportTransfer(viewport, rhi::TextureAspect::Color, GraphViewportCopyDirection::Publish,
-                                         outputColor).overwritesDestination);
+                                         outputColor)
+                .overwritesDestination);
     assert(viewport.Prepare(device, "ViewportWork", target, {0, 0, 1, 1}));
     const auto fullPublish = PlanGraphViewportCopies(viewport, GraphViewportCopyDirection::Publish);
     assert(fullPublish.color && !fullPublish.multisampleColor && !fullPublish.depth);
@@ -247,7 +249,8 @@ static void CheckPortableBufferRebind(rhi::ComputeHost &host, vk::VulkanComputeQ
     assert(resource(split) != GraphResourceHandle::InvalidId);
     description.buffers[1].input->Publish(replacement);
     assert(graph.Apply(current(), view));
-    assert(resource(split) == GraphResourceHandle::InvalidId && resource(replacement) != GraphResourceHandle::InvalidId);
+    assert(resource(split) == GraphResourceHandle::InvalidId &&
+           resource(replacement) != GraphResourceHandle::InvalidId);
 }
 
 static void CheckPortableBufferRebind(vk::VkDeviceContext &context)
@@ -291,8 +294,8 @@ static void CheckIndependentWorkHistorySides(rhi::Device &device)
     rhi::BufferDesc lightBuffer;
     lightBuffer.usage = rhi::BufferUsageFlags::Storage;
     lightBuffer.byteSize = 256;
-    std::array<std::shared_ptr<rhi::BufferResource>, 2> lights{
-        rhi::BufferResource::Allocate(device, lightBuffer), rhi::BufferResource::Allocate(device, lightBuffer)};
+    std::array<std::shared_ptr<rhi::BufferResource>, 2> lights{rhi::BufferResource::Allocate(device, lightBuffer),
+                                                               rhi::BufferResource::Allocate(device, lightBuffer)};
     assert(lights[0] && lights[1]);
     std::array<std::shared_ptr<int>, 4> snapshots;
     for (size_t history = 0; history < 2; ++history) {
@@ -485,8 +488,9 @@ static void CheckWorkTextureCopyCoverage(rhi::ComputeHost &host, rhi::ComputeWor
 {
     // Dispatch over a separate image, copying only the write-only output.
     dispatch.textureDomain = "source_tex";
-    auto recipe = std::make_shared<rhi::ComputeWorkRecipe>(host, std::vector<rhi::ComputeWorkSlot>{},
-        std::vector<rhi::ComputeWorkPort>{}, std::vector{std::move(dispatch)});
+    auto recipe =
+        std::make_shared<rhi::ComputeWorkRecipe>(host, std::vector<rhi::ComputeWorkSlot>{},
+                                                 std::vector<rhi::ComputeWorkPort>{}, std::vector{std::move(dispatch)});
     RenderGraphDescription graph;
     GraphTextureDesc domain;
     domain.name = "domain";
@@ -564,19 +568,21 @@ static void CheckWorkTextureCopyCoverage(rhi::ComputeHost &host, rhi::ComputeWor
             const float4 source = intermediate.Load(int3(thread.xy, 0));
             filtered.Store(thread.xy, float4(0.0, source.r, 0.0, source.a));
         }
-    )"}, ShaderCodeTarget::SpirV));
+    )"},
+                                                                                        ShaderCodeTarget::SpirV));
     const auto &entry = filterCode->entries.front();
     const rhi::ShaderModuleDesc shader{rhi::ShaderSourceLanguage::SpirV, entry.code.data(), entry.code.size()};
-    auto filterKernel = std::make_shared<rhi::ComputeKernel>(host, shader, entry.name,
-        std::vector<rhi::ComputeBufferBinding>{}, 0, rhi::ComputeKernel::PipelineCreation::Immediate, filterCode);
+    auto filterKernel =
+        std::make_shared<rhi::ComputeKernel>(host, shader, entry.name, std::vector<rhi::ComputeBufferBinding>{}, 0,
+                                             rhi::ComputeKernel::PipelineCreation::Immediate, filterCode);
     rhi::ComputeWorkDispatch filter;
     filter.kernel = std::move(filterKernel);
     filter.textureDomain = "filtered";
     auto &workBinding = graph.workBindings.front();
     auto stages = workBinding.recipe->GetDispatches();
     stages.push_back(std::move(filter));
-    workBinding.recipe = std::make_shared<rhi::ComputeWorkRecipe>(host, std::vector<rhi::ComputeWorkSlot>{},
-        std::vector<rhi::ComputeWorkPort>{}, std::move(stages));
+    workBinding.recipe = std::make_shared<rhi::ComputeWorkRecipe>(
+        host, std::vector<rhi::ComputeWorkSlot>{}, std::vector<rhi::ComputeWorkPort>{}, std::move(stages));
 
     graph.passes[0].clearColorR = 1.0f;
     graph.passes[0].clearColorA = 1.0f;
@@ -632,8 +638,13 @@ static void CheckWorkTextureCopyCoverage(rhi::ComputeHost &host, rhi::ComputeWor
     encoder.Transfer([&](const rhi::TransferCommandEncoder &transfer) {
         assert(transfer.CopyTextureToBuffer(image, readback, {rhi::TextureAspect::Color, 0, 0, 8, 4}));
     });
-    const rhi::BufferBarrier hostBarrier{readback, 0, packed.byteSize, rhi::Access::TransferWrite,
-                                         rhi::Access::HostRead, rhi::PipelineStage::Transfer, rhi::PipelineStage::Host};
+    const rhi::BufferBarrier hostBarrier{readback,
+                                         0,
+                                         packed.byteSize,
+                                         rhi::Access::TransferWrite,
+                                         rhi::Access::HostRead,
+                                         rhi::PipelineStage::Transfer,
+                                         rhi::PipelineStage::Host};
     encoder.TransitionBuffers(&hostBarrier, 1);
     assert(vkEndCommandBuffer(command) == VK_SUCCESS);
     assert(vkResetFences(context.GetDevice(), 1, &fence) == VK_SUCCESS);
@@ -713,13 +724,18 @@ static void CheckCompiledViewportPublication(vk::VkDeviceContext &context, VkCom
     partial.Record(encoder, {}, {}, nullptr, {});
     const auto image = output->color->GetTexture();
     const rhi::TextureBarrier toCopy{image, rhi::TextureAspect::Color, rhi::TextureLayout::ShaderReadOnly,
-                                    rhi::TextureLayout::TransferSource};
+                                     rhi::TextureLayout::TransferSource};
     encoder.TransitionTextures(&toCopy, 1);
     encoder.Transfer([&](const rhi::TransferCommandEncoder &transfer) {
         assert(transfer.CopyTextureToBuffer(image, readback, {rhi::TextureAspect::Color, 0, 0, 16, 8}));
     });
-    const rhi::BufferBarrier toHost{readback, 0, pixels.size(), rhi::Access::TransferWrite, rhi::Access::HostRead,
-                                   rhi::PipelineStage::Transfer, rhi::PipelineStage::Host};
+    const rhi::BufferBarrier toHost{readback,
+                                    0,
+                                    pixels.size(),
+                                    rhi::Access::TransferWrite,
+                                    rhi::Access::HostRead,
+                                    rhi::PipelineStage::Transfer,
+                                    rhi::PipelineStage::Host};
     encoder.TransitionBuffers(&toHost, 1);
     assert(vkEndCommandBuffer(command) == VK_SUCCESS);
     assert(vkResetFences(context.GetDevice(), 1, &fence) == VK_SUCCESS);
@@ -816,18 +832,20 @@ static void CheckGraphWorkTexturePublication(vk::VkDeviceContext &context, VkCom
         {
             destination.Store(thread.xy, source_tex.Load(int3(thread.xy / 2, 0)));
         }
-    )"}, ShaderCodeTarget::SpirV));
+    )"},
+                                                                                  ShaderCodeTarget::SpirV));
     const auto &entry = code->entries.front();
     const rhi::ShaderModuleDesc shader{rhi::ShaderSourceLanguage::SpirV, entry.code.data(), entry.code.size()};
     vk::VulkanComputeQueue queue;
     rhi::ComputeHost host(device, queue);
-    auto kernel = std::make_shared<rhi::ComputeKernel>(host, shader, entry.name,
-        std::vector<rhi::ComputeBufferBinding>{}, 0, rhi::ComputeKernel::PipelineCreation::Immediate, code);
+    auto kernel =
+        std::make_shared<rhi::ComputeKernel>(host, shader, entry.name, std::vector<rhi::ComputeBufferBinding>{}, 0,
+                                             rhi::ComputeKernel::PipelineCreation::Immediate, code);
     rhi::ComputeWorkDispatch work;
     work.kernel = kernel;
     work.textureDomain = "destination";
-    auto recipe = std::make_shared<rhi::ComputeWorkRecipe>(host, std::vector<rhi::ComputeWorkSlot>{},
-        std::vector<rhi::ComputeWorkPort>{}, std::vector{std::move(work)});
+    auto recipe = std::make_shared<rhi::ComputeWorkRecipe>(
+        host, std::vector<rhi::ComputeWorkSlot>{}, std::vector<rhi::ComputeWorkPort>{}, std::vector{std::move(work)});
     RenderGraphDescription graph;
     graph.textures.resize(2);
     graph.textures[0].name = "sampled";
@@ -1112,7 +1130,7 @@ Vertex vertex_main(uint id : SV_VulkanVertexID) {
     ApplyShaderAuthorResources(compiled, inputs);
     auto program = std::make_shared<FullscreenProgram>();
     program->code = std::make_shared<ShaderTargetCode>(std::move(compiled.targets.front()));
-    program->schema = schema;
+    program->SetSchema(schema);
     program->shaderId = "test/fullscreen";
     program->assetGuid = "test-fullscreen-guid";
     return program;
@@ -1151,17 +1169,22 @@ static void CheckAutomaticResolveVersions(vk::VkDeviceContext &context, VkComman
     JobSystem::Initialize(2);
     struct StopWorkers
     {
-        ~StopWorkers() { JobSystem::Shutdown(); }
+        ~StopWorkers()
+        {
+            JobSystem::Shutdown();
+        }
     } workers;
 
-    const auto shader = CompileFullscreen(R"slang(
+    const auto shader =
+        CompileFullscreen(R"slang(
 struct Image { Texture2D<float4> texture; SamplerState sampler; };
 Image inx_author_resource_source;
 [shader("fragment")]
 float4 fragment_main(Vertex input) : SV_Target0 {
     return inx_author_resource_source.texture.Sample(inx_author_resource_source.sampler, float2(0.5, 0.5));
 }
-)slang", R"({"domain":"fullscreen","inputs":[{"name":"source","kind":"Color2D"}],"parameters":[]})");
+)slang",
+                          R"({"domain":"fullscreen","inputs":[{"name":"source","kind":"Color2D"}],"parameters":[]})");
     auto description = std::make_shared<RenderGraphDescription>();
     description->textures = {{"camera", rhi::PixelFormat::RGBA8UNorm}, {"output", rhi::PixelFormat::RGBA8UNorm}};
     description->textures.front().role = GraphTextureRole::Camera;
@@ -1234,8 +1257,8 @@ float4 fragment_main(Vertex input) : SV_Target0 {
     assert(std::find(clearNames.begin(), clearNames.end(), "ResolveColor") == clearNames.end());
 
     constexpr uint64_t bytes = 32 * 16 * 4;
-    const auto readback = device.CreateBuffer({bytes, rhi::BufferUsageFlags::TransferDestination,
-                                               rhi::BufferMemory::Readback});
+    const auto readback =
+        device.CreateBuffer({bytes, rhi::BufferUsageFlags::TransferDestination, rhi::BufferMemory::Readback});
     assert(readback.IsValid() && vkResetCommandBuffer(command, 0) == VK_SUCCESS);
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     assert(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS);
@@ -1245,13 +1268,18 @@ float4 fragment_main(Vertex input) : SV_Target0 {
     graph.Record(encoder, {}, {}, nullptr, {});
     const auto image = graph.Output()->GetTexture();
     const rhi::TextureBarrier toCopy{image, rhi::TextureAspect::Color, rhi::TextureLayout::ShaderReadOnly,
-                                    rhi::TextureLayout::TransferSource};
+                                     rhi::TextureLayout::TransferSource};
     encoder.TransitionTextures(&toCopy, 1);
     encoder.Transfer([&](const rhi::TransferCommandEncoder &transfer) {
         assert(transfer.CopyTextureToBuffer(image, readback, {rhi::TextureAspect::Color, 0, 0, 32, 16}));
     });
-    const rhi::BufferBarrier toHost{readback, 0, bytes, rhi::Access::TransferWrite, rhi::Access::HostRead,
-                                   rhi::PipelineStage::Transfer, rhi::PipelineStage::Host};
+    const rhi::BufferBarrier toHost{readback,
+                                    0,
+                                    bytes,
+                                    rhi::Access::TransferWrite,
+                                    rhi::Access::HostRead,
+                                    rhi::PipelineStage::Transfer,
+                                    rhi::PipelineStage::Host};
     encoder.TransitionBuffers(&toHost, 1);
     assert(vkEndCommandBuffer(command) == VK_SUCCESS && vkResetFences(context.GetDevice(), 1, &fence) == VK_SUCCESS);
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};

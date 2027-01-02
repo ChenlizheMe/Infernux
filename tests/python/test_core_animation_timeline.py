@@ -107,6 +107,32 @@ def test_prepared_track_keeps_key_boundaries_and_rebinds_constant_pose():
         assert b.writes[-1][:3] == tuple(clip.sample(.2)[0])
 
 
+def test_constant_joint_loop_keeps_clock_across_wraps_and_rebinding():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from infernux.core._timeline_playback import TimelinePlayback
+    from infernux.core.timeline_fsm_runtime import TimelineFSMRuntime
+
+    clip = AnimationTimeline(duration=.75, apply_mode=APPLY_ABSOLUTE, keyframes=[
+        TimelineKeyframe(time=0.), TimelineKeyframe(time=.75),
+    ])
+    owner = TimelineFSMRuntime()
+    owner._playing = True
+    owner.playback_speed = 1.5
+    owner._state = SimpleNamespace(loop=True, speed=.5, transitions=[])
+    owner._timeline_playback = TimelinePlayback(clip, None)
+    a, b = Mock(), Mock()
+    for dt in (0., .25, .75, 3.5):
+        owner.update(dt, a)
+    assert owner.normalized_time == .5
+    assert a.set_local_trs.call_count == 1
+    owner.update(0., b)
+    b.set_local_trs.assert_called_once_with(*a.set_local_trs.call_args.args)
+    owner._state.loop = False
+    owner.update(.5, b)
+    assert not owner.is_playing
+
+
 def test_held_track_rebinds_and_checks_transitions_without_resampling(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock

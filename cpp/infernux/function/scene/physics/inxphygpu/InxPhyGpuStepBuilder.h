@@ -144,29 +144,50 @@ class StepBuilder
         return std::exchange(m_rayIndex, std::nullopt);
     }
 
+    std::optional<uint32_t> TryBindImmutable(const std::shared_ptr<ComputeBuffer> &buffer,
+                                             const ComputeBufferDesc &required)
+    {
+        if (programsOnly || !buffer)
+            return std::nullopt;
+        const auto ticket = buffer->GetLastWriteSubmission();
+        ComputeWorkSlot candidate{required, buffer, false};
+        if (!buffer->GetHost().SharesServicesWith(host) || !candidate.Accepts(buffer->GetDesc()) ||
+            !buffer->GetBuffer().IsValid() || !ticket.IsValid() || ticket.device != host.device.GetDeviceId() ||
+            !buffer->HasInitializedRange(0, required.GetByteSize()))
+            return std::nullopt;
+        const auto index = static_cast<uint32_t>(slots.size());
+        slots.push_back(std::move(candidate));
+        return index;
+    }
+
     uint32_t BindConvexModel(const InxPhyGpuCollisionModel &collision)
     {
         const auto &words = collision.ConvexWords();
         const uint64_t expectedWords = std::max(size_t{1}, words.size()) * (sizeof(ModelWords) / sizeof(uint32_t));
-        const uint64_t expectedBytes = expectedWords * sizeof(uint32_t);
-        if (!programsOnly && sharedConvexModel && collision.sharedConvexData &&
-            sharedConvexSource == collision.sharedConvexData) {
-            const auto ticket = sharedConvexModel->GetLastWriteSubmission();
+        if (collision.sharedConvexData && sharedConvexSource == collision.sharedConvexData) {
             const ComputeBufferDesc required{expectedWords, ComputeScalarType::UInt32, 1, BufferUsageFlags::Storage};
-            const ComputeWorkSlot candidate{required, sharedConvexModel, false};
-            if (sharedConvexModel->GetHost().SharesServicesWith(host) &&
-                candidate.Accepts(sharedConvexModel->GetDesc()) && sharedConvexModel->GetBuffer().IsValid() &&
-                ticket.IsValid() && ticket.device == host.device.GetDeviceId() &&
-                sharedConvexModel->HasInitializedRange(0, expectedBytes)) {
-                const auto index = static_cast<uint32_t>(slots.size());
-                slots.push_back(candidate);
-                convexModelSlot = index;
-                return index;
+            if (const auto slot = TryBindImmutable(sharedConvexModel, required)) {
+                convexModelSlot = *slot;
+                return *slot;
             }
         }
         const auto slot = Shared("convexModel", words);
         convexModelSlot = slot;
         return slot;
+    }
+
+    uint32_t BindAvbdColor(uint32_t color, uint32_t massStride)
+    {
+        if (worlds == 1 && previousAvbdColors && color < previousAvbdColors->size()) {
+            const ComputeBufferDesc required{4, ComputeScalarType::UInt32, 1,
+                                             BufferUsageFlags::Storage | BufferUsageFlags::Uniform};
+            if (const auto slot = TryBindImmutable((*previousAvbdColors)[color], required))
+                return *slot;
+        }
+        // contact_avbd_primal indexes mass by world * stride. For world zero
+        // the stride can stay zero across changes to the packed mass layout.
+        const ModelWords options{color, worlds == 1 ? 0u : massStride, 0, 0};
+        return Seed("avbdColor" + std::to_string(color), 4, &options, 1, BufferUsageFlags::Uniform);
     }
 
     ComputeWorkRange Range(uint32_t slot) const
@@ -395,33 +416,15 @@ class StepBuilder
     std::shared_ptr<ComputeKernel> Kernel(const ShaderTargetCode &program, const ShaderEntryPointCode &entry,
                                           const Bindings &bindings, Projection bindingOf)
     {
-        if (entry.bindings.size() != bindings.size())
-            throw std::logic_error("inxphygpu step resource count for " + entry.name + ": shader declares " +
-                                   std::to_string(entry.bindings.size()) + ", step binds " +
-                                   std::to_string(bindings.size()));
-        auto &kernel = kernels[&entry];
-        std::vector<ComputeBufferBinding> descriptors;
-        if (!kernel)
-            descriptors.reserve(bindings.size());
-        for (const auto &use : bindings) {
-            const auto binding = bindingOf(use);
-            const std::array<uint32_t, 2> key{0, binding};
-            if (std::find(entry.bindings.begin(), entry.bindings.end(), key) == entry.bindings.end())
-                throw std::logic_error("inxphygpu step resource is absent from " + entry.name);
-            if (!kernel) {
-                const auto resource =
-                    std::find_if(program.resources.begin(), program.resources.end(),
-                                 [&](const auto &r) { return r.set == key[0] && r.binding.binding == key[1]; });
-                if (resource == program.resources.end())
-                    throw std::logic_error("inxphygpu step resource has no layout in " + entry.name);
-                descriptors.push_back({binding, resource->binding.type, resource->binding.readOnlyStorage});
-            }
-        }
-        if (!kernel) {
-            kernel = AcquireCachedKernel(entry, std::move(descriptors));
-            programOrder.push_back(kernel);
-        }
-        return kernel;
+        auto &layout = kernels[&entry];
+        if (layout && layout->Matches(program, entry, bindings, bindingOf))
+            return layout->kernel;
+        auto next = InxPhyGpuKernelCache::AcquireReflected(host, target, program, entry, bindings, bindingOf);
+        // Permutations share the same native pipeline. Prepare it once per entry.
+        if (!layout)
+            programOrder.push_back(next->kernel);
+        layout = std::move(next);
+        return layout->kernel;
     }
 
     void Add(std::string_view module, std::string_view name, uint32_t x, std::initializer_list<Use> uses,
@@ -438,21 +441,48 @@ class StepBuilder
         return slot;
     }
 
+    bool TryReuseScratch(const std::string &name, uint32_t slot)
+    {
+        if (programsOnly || !reusableScratchPorts)
+            return false;
+        // Adjacent scene layouts normally bind scratch in the same order.
+        // Optional stages may change it, so always match the name before use.
+        const auto &previous = *reusableScratchPorts;
+        const auto index = scratchPortSlots.size();
+        const auto found =
+            index < previous.size() && previous[index].first == name
+                ? previous.begin() + index
+                : std::find_if(
+                      previous.begin(), previous.end(), [&](const auto &entry) { return entry.first == name; });
+        if (found == previous.end())
+            return false;
+        const auto &buffer = found->second;
+        if (!buffer || buffer->IsFrozen() || buffer->GetAllocation()->IsReadProtected() ||
+            !buffer->GetHost().SharesServicesWith(host) || !buffer->GetBuffer().IsValid() ||
+            !slots[slot].Accepts(buffer->GetDesc()) || !buffer->HasInitializedRange(0, Range(slot).byteSize))
+            return false;
+        reusedPortInputs.emplace_back(static_cast<uint32_t>(ports.size()), buffer);
+        return true;
+    }
+
+    // A complete writer in the fixed recipe produces these rows from scratch.
+    // Binding the predecessor as an output preserves the first-writer proof:
+    // stale data cannot satisfy a read, even when the old allocation was initialized.
+    uint32_t OverwrittenScratch(std::string name, uint64_t words, BufferUsageFlags usage = BufferUsageFlags::None)
+    {
+        const auto slot = Slot(words, usage);
+        if (worlds == 1 && initialWorlds && !programsOnly) {
+            if (TryReuseScratch(name, slot))
+                ports.push_back({name, Range(slot), false});
+            scratchPortSlots.emplace_back(std::move(name), slot);
+        }
+        return slot;
+    }
+
     uint32_t ReusableZero(std::string name, uint64_t words, BufferUsageFlags usage = BufferUsageFlags::None)
     {
         const auto slot = Slot(words, usage);
-        if (!programsOnly && reusableScratchPorts) {
-            if (const auto found = reusableScratchPorts->find(name); found != reusableScratchPorts->end()) {
-                const auto &buffer = found->second;
-                const auto range = Range(slot);
-                if (buffer && !buffer->IsFrozen() && !buffer->GetAllocation()->IsReadProtected() &&
-                    buffer->GetHost().SharesServicesWith(host) && buffer->GetBuffer().IsValid() &&
-                    slots[slot].Accepts(buffer->GetDesc()) && buffer->HasInitializedRange(0, range.byteSize)) {
-                    const auto portIndex = static_cast<uint32_t>(ports.size());
-                    reusedPortInputs.emplace_back(portIndex, buffer);
-                }
-            }
-        }
+        TryReuseScratch(name, slot);
         scratchPortSlots.emplace_back(name, slot);
         ClearOnInitialize(std::move(name), slot);
         return slot;
@@ -461,23 +491,12 @@ class StepBuilder
     uint32_t TransientScratch(std::string name, uint64_t words, BufferUsageFlags usage = BufferUsageFlags::None)
     {
         const auto slot = Slot(words, usage);
-        if (!programsOnly && reusableScratchPorts) {
-            if (const auto found = reusableScratchPorts->find(name); found != reusableScratchPorts->end()) {
-                const auto &buffer = found->second;
-                const auto range = Range(slot);
-                if (buffer && !buffer->IsFrozen() && !buffer->GetAllocation()->IsReadProtected() &&
-                    buffer->GetHost().SharesServicesWith(host) && buffer->GetBuffer().IsValid() &&
-                    slots[slot].Accepts(buffer->GetDesc()) && buffer->HasInitializedRange(0, range.byteSize)) {
-                    const auto portIndex = static_cast<uint32_t>(ports.size());
-                    ports.push_back({name, range, true});
-                    reusedPortInputs.emplace_back(portIndex, buffer);
-                    scratchPortSlots.emplace_back(std::move(name), slot);
-                    return slot;
-                }
-            }
-        }
+        const bool reuse = TryReuseScratch(name, slot);
         scratchPortSlots.emplace_back(name, slot);
-        ClearOnInitialize(std::move(name), slot);
+        if (reuse)
+            ports.push_back({std::move(name), Range(slot), true});
+        else
+            ClearOnInitialize(std::move(name), slot);
         return slot;
     }
 
@@ -567,23 +586,19 @@ class StepBuilder
     std::vector<ComputeWorkDispatch> dispatches;
     std::vector<ComputeWorkDispatch> initialize;
     std::vector<InitialValue> initial;
-    const std::unordered_map<std::string, std::shared_ptr<ComputeBuffer>> *reusableScratchPorts = nullptr;
+    const InxPhyGpuStateHandoff::ScratchPorts *reusableScratchPorts = nullptr;
+    const InxPhyGpuStateHandoff::SingleWorldAvbdColors *previousAvbdColors = nullptr;
+    std::vector<uint32_t> singleWorldAvbdColorSlots;
     std::vector<std::pair<uint32_t, std::shared_ptr<ComputeBuffer>>> reusedPortInputs;
     std::vector<std::pair<std::string, uint32_t>> scratchPortSlots;
 
   private:
-    std::shared_ptr<ComputeKernel> AcquireCachedKernel(const ShaderEntryPointCode &entry,
-                                                       std::vector<ComputeBufferBinding> descriptors)
-    {
-        return InxPhyGpuKernelCache::Acquire(host, target, entry, std::move(descriptors));
-    }
-
     ComputeHost &host;
     ShaderCodeTarget target;
     const std::vector<InxPhyGpuStepInitialWorld> *initialWorlds;
     bool programsOnly;
     std::array<std::unordered_map<std::string_view, const ShaderTargetCode *>, 2> programs;
-    std::unordered_map<const ShaderEntryPointCode *, std::shared_ptr<ComputeKernel>> kernels;
+    std::unordered_map<const ShaderEntryPointCode *, std::shared_ptr<const InxPhyGpuKernelCache::Entry>> kernels;
     std::vector<std::shared_ptr<ComputeKernel>> programOrder;
     std::optional<PhysicsRayIndex> m_rayIndex;
     const InxPhyGpuModel *m_rayIndexModel = nullptr;
@@ -599,6 +614,10 @@ inline ComputeDispatchDesc BindDispatch(ComputeWorkDispatch command,
     snapshot.groupCountY = command.groupCountY;
     snapshot.proof.emplace();
     snapshot.proof->writes = std::move(command.completeWrites);
+    snapshot.buffers.reserve(command.bindings.size());
+    snapshot.bufferAccesses.reserve(command.bindings.size());
+    if (command.bindings.size() > 1)
+        snapshot.proof->reads.reserve(command.bindings.size());
     for (const auto &binding : command.bindings) {
         if (binding.access != W)
             snapshot.proof->reads.push_back(

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "WorldStoreBundle.h"
+#include "physics/PhysicsInitializationTiming.h"
 
 #include <algorithm>
 #include <array>
@@ -77,6 +78,8 @@ class RuntimeWorld final
         uint64_t physicsSubmitNs = 0;
         uint64_t physicsCompleteNs = 0;
         uint64_t physicsDeviceNs = 0;
+        PhysicsInitializationTiming physicsInitialization;
+        PhysicsSubmissionTiming physicsSubmission;
         uint64_t publishedNs = 0;
         uint64_t snapshotPublishedNs = 0;
         uint64_t presentAcceptedNs = 0;
@@ -291,7 +294,7 @@ class RuntimeWorld final
         // MeshRenderer component registry — populated by MeshRenderer OnEnable/OnDisable.
         // Avoids per-frame GetAllObjects() + dynamic_cast in CollectRenderables.
         std::vector<MeshRenderer *> activeMeshRenderers;
-        std::unordered_set<MeshRenderer *> activeMeshRendererSet; // O(1) duplicate check
+        std::unordered_map<MeshRenderer *, size_t> activeMeshRendererSlots;
         std::unordered_map<MeshRenderer *, SkinnedMeshRenderer *> pendingSkinPoseHistoryCommits;
         std::unordered_map<Transform *, SkeletonInstance *> skeletonBoneOwners;
         std::vector<SkeletonInstance *> pendingSkeletonPoses;

@@ -140,8 +140,9 @@ ShaderProgram::~ShaderProgram()
 
 ShaderProgram::ShaderProgram(ShaderProgram &&other) noexcept
     : m_device(other.m_device), m_shaderId(std::move(other.m_shaderId)), m_variantKey(std::move(other.m_variantKey)),
-      m_vertModule(other.m_vertModule), m_fragModule(other.m_fragModule), m_ownsVertModule(other.m_ownsVertModule),
-      m_fragSpirv(std::move(other.m_fragSpirv)), m_vertexEntryPoint(std::move(other.m_vertexEntryPoint)),
+      m_variantKeyHash(other.m_variantKeyHash), m_vertModule(other.m_vertModule), m_fragModule(other.m_fragModule),
+      m_ownsVertModule(other.m_ownsVertModule), m_fragSpirv(std::move(other.m_fragSpirv)),
+      m_vertexEntryPoint(std::move(other.m_vertexEntryPoint)),
       m_fragmentEntryPoint(std::move(other.m_fragmentEntryPoint)), m_domain(other.m_domain),
       m_vertReflection(std::move(other.m_vertReflection)), m_fragReflection(std::move(other.m_fragReflection)),
       m_descriptorBindings(std::move(other.m_descriptorBindings)),
@@ -176,6 +177,7 @@ ShaderProgram &ShaderProgram::operator=(ShaderProgram &&other) noexcept
         m_device = other.m_device;
         m_shaderId = std::move(other.m_shaderId);
         m_variantKey = std::move(other.m_variantKey);
+        m_variantKeyHash = other.m_variantKeyHash;
         m_vertModule = other.m_vertModule;
         m_fragModule = other.m_fragModule;
         m_ownsVertModule = other.m_ownsVertModule;
@@ -218,6 +220,9 @@ bool ShaderProgram::Create(VkDevice device, const std::vector<char> &vertSpirv, 
 {
     m_device = device;
     m_variantKey = variantKey;
+    // The publication is immutable. All materials using it fold the same
+    // stage names and device contract into their pipeline keys.
+    m_variantKeyHash = ShaderProgramVariantKeyHash{}(variantKey);
     m_shaderId = variantKey.ToString();
     m_vertexEntryPoint = metadata.vertexEntryPoint;
     m_fragmentEntryPoint = metadata.fragmentEntryPoint;

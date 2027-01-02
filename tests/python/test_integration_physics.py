@@ -867,6 +867,17 @@ class TestRigidbodyStateBatch:
             assert {tuple(sorted(pair)) for pair in events["collider_ids"].tolist()} == expected
             overflow = next(row for row in reads if row["purpose"] == "contact_reports_overflow")
             assert overflow["standalone_packets"] == 0
+            # A complete receipt must consume the extra allowance for the rebuild,
+            # even when several substeps share the inline stream.
+            rebuilt = next(row for row in reads if row["purpose"] == "contact_reports_inline")
+            _physics_play.frames(1, dt)
+            with _physics_play.scope():
+                reads = SceneManager.instance().get_physics_readback_stats(reset=True)
+                events = PublicPhysics.get_contact_events()
+            assert {tuple(sorted(pair)) for pair in events["collider_ids"].tolist()} == expected
+            steady = next(row for row in reads if row["purpose"] == "contact_reports_inline")
+            assert steady["transfer_bytes"] < rebuilt["transfer_bytes"]
+            assert next(row for row in reads if row["purpose"] == "contact_reports_overflow")["standalone_packets"] == 0
         finally:
             with _physics_play.scope():
                 PublicPhysics.set_contact_event_stream_enabled(False)
@@ -4471,6 +4482,49 @@ def test_gpu_topology_handoff_lazy_rays_and_parallel_dynamic_bvh(scene, _physics
         )
         assert hit_debris is not None
         assert hit_debris.collider.game_object.name == "BurstDebris_0"
+
+
+def test_gpu_local_shape_leaves_follow_topology_pose_and_member_edits(scene, _physics_play):
+    scene._set_authoring_physics_backend(PhysicsBackend.GPU)
+    for name, x in (("Removable", -8), ("Resident", -4)):
+        obj = scene.create_game_object(name)
+        obj.transform.position = Vector3(x, 0, 0)
+        obj.add_component("BoxCollider")
+        obj.add_component("Rigidbody").use_gravity = False
+    owner = scene.create_game_object("Compound")
+    owner.add_component("BoxCollider").center = Vector3(2, 0, 0)
+    owner.add_component("SphereCollider").center = Vector3(6, 0, 0)
+
+    runtime = _physics_play.start()
+    with _physics_play.scope():
+        dt = SceneManager.instance().get_fixed_time_step()
+        live = runtime.find("Compound")
+        box = live.get_component("BoxCollider")
+        sphere = live.get_component("SphereCollider")
+        removable = runtime.find("Removable")
+
+        def member(x):
+            hit = Physics.raycast(Vector3(x, 3, 0), Vector3(0, -1, 0), 6)
+            return None if hit is None else hit.collider.component_id
+
+        _physics_play.frames(2, dt)
+        assert (member(2), member(6)) == (box.component_id, sphere.component_id)
+        # Shift the geometry rows while moving the static body without changing its local shapes.
+        removable.active = False
+        live.transform.position = Vector3(10, 0, 0)
+        _physics_play.frames(2, dt)
+        assert member(2) is None
+        assert (member(12), member(16)) == (box.component_id, sphere.component_id)
+        # A single offset box now replaces the compound. Re-enrollment must retain that new shape.
+        live.remove_component(sphere)
+        box.center = Vector3(3, 0, 0)
+        _physics_play.frames(2, dt)
+        assert member(16) is None
+        assert member(13) == box.component_id
+        removable.active = True
+        _physics_play.frames(2, dt)
+        assert member(12) is None
+        assert member(13) == box.component_id
 
 
 def test_gpu_incremental_topology_scratch_reuse_and_batch_clone(scene, _physics_play):

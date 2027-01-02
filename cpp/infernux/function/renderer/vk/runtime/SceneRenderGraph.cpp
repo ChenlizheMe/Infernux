@@ -959,6 +959,7 @@ void SceneRenderGraph::ReleaseViewGpuResources() noexcept
 void SceneRenderGraph::Destroy()
 {
     m_graphResults.Cancel("render view was destroyed");
+    m_rejectedWorldUIDepth.reset();
     ReleaseParticleViewBindings();
     if (m_particleViewDiagnosticState) {
         std::scoped_lock lock(m_particleViewDiagnosticState->mutex);
@@ -1704,10 +1705,51 @@ bool SceneRenderGraph::PrepareParticlePipelines()
     return ready;
 }
 
+// A UI pass can become drawable again without a new Python graph. Remember
+// exactly which layer and, for a material error, which visible draw blocked it.
+void SceneRenderGraph::RejectWorldUIDepth(const GraphPassDesc &pass, const DrawCall *draw)
+{
+    auto &rejection = m_rejectedWorldUIDepth.emplace();
+    rejection.layerMask = pass.PrimaryCommand()->worldUILayerMask;
+    rejection.preservesDepth = m_cameraClearFlags == CameraClearFlags::DontClear;
+    if (draw) {
+        auto &core = *m_backend->vkCore;
+        const auto &material = core.GetDrawMaterial(*draw);
+        rejection.drawIndex = static_cast<size_t>(draw - GetCachedDrawCalls().data());
+        rejection.material = material;
+        rejection.materialRevision = material->GetResourceVersion();
+        rejection.pipelineGeneration = core.GetMaterialPipelineManager().GetPipelinePublicationGeneration();
+    }
+    m_graphBuilt = false;
+    m_needsRebuild = true;
+}
+
+bool SceneRenderGraph::WorldUIDepthStillRejected() const
+{
+    const auto &rejection = *m_rejectedWorldUIDepth;
+    if (rejection.preservesDepth != (m_cameraClearFlags == CameraClearFlags::DontClear) || !m_screenUIRenderer ||
+        !m_screenUIRenderer->HasSelectiveWorldOcclusion(rejection.layerMask & m_cachedCameraView.cullingMask,
+                                                        m_worldUISnapshot))
+        return false;
+    if (!rejection.drawIndex)
+        return true;
+    const auto &draws = GetCachedDrawCalls();
+    const size_t index = *rejection.drawIndex;
+    if (index >= draws.size() || !draws[index].frustumVisible)
+        return false;
+    auto &core = *m_backend->vkCore;
+    const auto &material = core.GetDrawMaterial(draws[index]);
+    return material && rejection.material.lock() == material &&
+           material->GetResourceVersion() == rejection.materialRevision &&
+           core.GetMaterialPipelineManager().GetPipelinePublicationGeneration() == rejection.pipelineGeneration;
+}
+
 void SceneRenderGraph::EnsureGraphBuilt()
 {
     m_meshPipelinesPending = false;
     m_builtinComputePipelinesPending = false;
+    if (m_rejectedWorldUIDepth && !WorldUIDepthStillRejected())
+        m_rejectedWorldUIDepth.reset();
     if ((m_hasPythonGraph && !m_pythonGraphValid) || HasRejectedOutput()) {
         m_graphBuilt = false;
         return;
@@ -1966,6 +2008,7 @@ void SceneRenderGraph::EnsureGraphBuilt()
     }
     if (worldUIDepthSignature && m_backend->vkCore) {
         std::optional<WorldUIDepthReplay> replay;
+        const GraphPassDesc *replayPass = nullptr;
         const uint32_t cameraMask = m_cachedCameraView.cullingMask;
         for (const auto &pass : m_pythonGraphDesc.passes) {
             const auto *command = pass.PrimaryCommand();
@@ -1976,42 +2019,37 @@ void SceneRenderGraph::EnsureGraphBuilt()
             auto candidate = BuildWorldUIDepthReplay(m_pythonGraphDesc,
                                                      m_cameraClearFlags == CameraClearFlags::DontClear, pass.name);
             if (!candidate) {
-                INXLOG_ERROR("Selective World UI occlusion requires one cleared Forward scene-depth writer; "
-                             "pass '",
-                             pass.name, "' or camera depth-preservation policy cannot be replayed exactly");
-                m_graphBuilt = false;
-                m_needsRebuild = true;
+                INXLOG_ERROR("Selective World UI occlusion cannot replay the scene depth before pass '", pass.name,
+                             "'. Expected cleared Forward or GBuffer depth without camera depth preservation");
+                RejectWorldUIDepth(pass);
                 return;
             }
-            // Every accepted stage shares the one scene-depth producer. Keep
-            // its owned command for material checks, independent of its name.
-            if (!replay)
-                replay = std::move(candidate);
+            // A later stage may also see the forward continuation of the GBuffer.
+            replay = std::move(candidate);
+            replayPass = &pass;
         }
-        const GraphCommandDesc *opaqueCommand = replay ? &replay->draw : nullptr;
-        if (opaqueCommand && opaqueCommand->type == GraphCommandType::DrawRenderers) {
+        if (replay) {
+            const auto &opaque = replay->draw;
             for (const auto &draw : GetCachedDrawCalls()) {
-                if (!draw.frustumVisible)
+                if (!draw.frustumVisible || DrawSetForDomain(draw.identity.domain) != RenderDrawSet::Scene)
                     continue;
                 const auto &material = m_backend->vkCore->GetDrawMaterial(draw);
-                if (!material || material->GetRenderQueue() < opaqueCommand->queueMin ||
-                    material->GetRenderQueue() > opaqueCommand->queueMax)
-                    continue;
-                const auto &tag = material->GetPassTag();
-                if (!opaqueCommand->passTag.empty() && !tag.empty() && tag != opaqueCommand->passTag)
+                if (!material || !SceneDrawMatchesSource(material->GetRenderQueue(), material->GetPassTag(),
+                                                         opaque.queueMin, opaque.queueMax, opaque.passTag, false))
                     continue;
                 const auto &state = material->GetRenderState();
                 if (!state.depthWriteEnable)
                     continue;
                 const auto *committed = m_backend->vkCore->ResolveMeshMaterial(material);
                 const auto artifact = committed ? committed->shaderArtifact : nullptr;
+                if (!SceneDrawMatchesMaterial(replay->CombinedFilter(), artifact.get()))
+                    continue;
                 if (!state.depthTestEnable || state.stencilTestEnable || !artifact ||
                     !artifact->FindVariant(ShaderCompileTarget::Depth)) {
                     INXLOG_ERROR("Selective World UI occlusion cannot replay depth-writing material '",
                                  material->GetName(),
                                  "': it requires ordinary depth testing, no stencil test, and a Depth shader variant");
-                    m_graphBuilt = false;
-                    m_needsRebuild = true;
+                    RejectWorldUIDepth(*replayPass, &draw);
                     return;
                 }
             }
@@ -3074,6 +3112,7 @@ void SceneRenderGraph::ClearCachedFrameState()
     m_hasPythonGraph = false;
     m_pythonGraphValid = false;
     m_rejectedGraphSourceRevision.reset();
+    m_rejectedWorldUIDepth.reset();
     m_fullscreenPassPipelines.clear();
     m_viewShadowAtlas = nullptr;
     m_parameterBlocks.clear();
@@ -3085,6 +3124,7 @@ void SceneRenderGraph::ClearCachedFrameState()
 void SceneRenderGraph::InvalidateForSceneBoundary()
 {
     m_graphResults.Reset("render view scene boundary");
+    m_rejectedWorldUIDepth.reset();
     ClearCachedViewSubmission();
 
     m_preparedShadowViews.clear();

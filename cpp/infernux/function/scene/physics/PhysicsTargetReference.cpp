@@ -62,6 +62,15 @@ PhysicsTargetReference::PhysicsTargetReference(const Component *component)
     }
 }
 
+bool PhysicsTargetReference::MatchesLiveComponent(const Component &live) const noexcept
+{
+    if (RetainedOwnerScope::s_current)
+        return SameComponentIdentity(PhysicsTargetReference(&live));
+    const auto &registry = live.GetRegistry();
+    return m_componentGeneration == live.GetLifetimeGeneration() && m_componentId == live.GetComponentID() &&
+           !m_registry.owner_before(registry) && !registry.owner_before(m_registry);
+}
+
 Component *PhysicsTargetReference::GetComponent() const
 {
     return ResolveFromRegistry(m_registry, m_componentId, m_componentGeneration);

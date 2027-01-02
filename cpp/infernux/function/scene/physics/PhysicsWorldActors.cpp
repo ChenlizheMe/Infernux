@@ -8,6 +8,7 @@
 #include <Jolt/Physics/Collision/Shape/EmptyShape.h>
 #include "../ArticulationBody.h"
 #include "../Joint.h"
+#include "PhysicsShapeLeaves.h"
 #include "PhysicsWorldInternal.h"
 
 namespace infernux
@@ -840,32 +841,45 @@ PhysicsWorld::CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain, bool consumeRest
         store.HasPendingJointDependencies(world))
         return nullptr;
 
-    std::vector<std::pair<uint64_t, uint32_t>> actorsByOwner;
-    actorsByOwner.reserve(domain.bodyIds.size());
-    for (const auto id : domain.bodyIds) {
-        const auto &actor = store.GetActor(domain.bodyActors.at(id).actor);
+    // Registration and ECS storage stay stable during this owner-thread capture.
+    // Keep the resolved entries local to this call, including across the sort.
+    struct ActorRow
+    {
+        uint64_t ownerId;
+        uint32_t bodyId;
+        BodyRegistration *binding;
+        const PhysicsActorData *actor;
+    };
+    std::vector<ActorRow> actorsByOwner;
+    actorsByOwner.reserve(domain.bodyActors.size());
+    for (auto &[id, binding] : domain.bodyActors) {
+        const auto &actor = store.GetActor(binding.actor);
         if (actor.bodyInBroadphase && !actor.sceneSuspended)
-            actorsByOwner.emplace_back(actor.owner->GetID(), id);
+            actorsByOwner.push_back({actor.owner->GetID(), id, &binding, &actor});
     }
     // A mesh can finish cooking after other bodies are registered in its world.
     // Model rows follow scene identity independently of that completion order.
-    std::sort(actorsByOwner.begin(), actorsByOwner.end());
+    std::sort(actorsByOwner.begin(), actorsByOwner.end(), [](const ActorRow &a, const ActorRow &b) {
+        return a.ownerId != b.ownerId ? a.ownerId < b.ownerId : a.bodyId < b.bodyId;
+    });
 
     TransformECSStore::PhysicsPoseReadScope authored(*world.stores.transforms);
     std::vector<InxPhyGpuSceneActor> actors;
     std::vector<InxPhyGpuRegisteredBody> bodies;
     actors.reserve(actorsByOwner.size());
     bodies.reserve(actorsByOwner.size());
-    for (const auto &actorKey : actorsByOwner) {
-        const auto id = actorKey.second;
-        auto &binding = domain.bodyActors.at(id);
-        const auto &actor = store.GetActor(binding.actor);
+    for (const auto &row : actorsByOwner) {
+        const auto id = row.bodyId;
+        auto &binding = *row.binding;
+        const auto &actor = *row.actor;
         auto captured = binding.nativeAuthor ? std::nullopt : PhysicsActorAuthoring::Capture(actor);
         if (!binding.nativeAuthor && !captured)
             return nullptr;
         const auto *author = binding.nativeAuthor ? binding.nativeAuthor.get() : &*captured;
-        if (const auto *body = dynamic_cast<const ArticulationBody *>(actor.rigidbody);
-            body && author->body && author->body->articulation) {
+        const auto *body = author->body && author->body->articulation
+                               ? dynamic_cast<const ArticulationBody *>(actor.rigidbody)
+                               : nullptr;
+        if (body) {
             if (!captured)
                 captured.emplace(*author);
             auto &drive = *captured->body->articulation;
@@ -892,6 +906,14 @@ PhysicsWorld::CaptureInxPhyGpuSceneSetup(PhysicsDomain &domain, bool consumeRest
         } else {
             auto prepared = PrepareInxPhyGpuSceneActor(*author);
             if (canCacheCapture) {
+                // Only the compound/decorator traversal depends on subshape paths. These
+                // authored shapes are immutable for the lifetime of this shape revision.
+                const auto type = author->shape->GetSubType();
+                if (type == JPH::EShapeSubType::StaticCompound || type == JPH::EShapeSubType::RotatedTranslated) {
+                    prepared.actor.localLeaves =
+                        std::make_shared<const std::vector<PhysicsShapeLeaf>>(CollectPhysicsShapeLeaves(
+                            *author->shape, static_cast<uint32_t>(prepared.actor.colliders.size())));
+                }
                 binding.cachedGpuCapture = std::make_shared<CachedGpuActorCapture>(
                     CachedGpuActorCapture{author, binding.stagedShapeRevision, authorGravity, prepared});
             } else {

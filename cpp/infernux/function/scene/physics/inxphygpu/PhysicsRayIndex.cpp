@@ -24,8 +24,6 @@ struct NodeInfo
     uint32_t primitives = 0;
 };
 
-using RefitLevels = std::vector<std::vector<uint32_t>>;
-
 uint32_t AppendIndices(std::vector<RayIndexWord> &records, const std::vector<uint32_t> &indices)
 {
     const auto offset = static_cast<uint32_t>(records.size());
@@ -49,33 +47,13 @@ std::vector<uint32_t> BuildEscapeLinks(const std::vector<spatial::BvhNode> &node
     return links;
 }
 
-void ScheduleSubtrees(const std::vector<spatial::BvhNode> &nodes, const std::vector<NodeInfo> &info,
-                      const std::vector<uint32_t> &escape, uint32_t root, std::vector<RefitLevels> &subtrees,
-                      RefitLevels &upper)
-{
-    const auto &entry = info[root];
-    if (entry.primitives <= RefitSubtreeSize) {
-        auto &levels = subtrees.emplace_back(entry.height + 1);
-        for (auto index = root; index < escape[root]; ++index)
-            levels[info[index].height].push_back(index);
-        return;
-    }
-
-    upper[entry.height].push_back(root);
-    ScheduleSubtrees(nodes, info, escape, nodes[root].first, subtrees, upper);
-    ScheduleSubtrees(nodes, info, escape, nodes[root].second, subtrees, upper);
-}
-
 PhysicsRayIndex PackPhysicsRayIndexTree(const spatial::Bvh &tree, const std::vector<uint32_t> &ordered,
                                         const std::vector<uint32_t> &planeIds)
 {
     PhysicsRayIndex result;
     const auto count = static_cast<uint32_t>(tree.nodes.size());
     result.nodeCount = count;
-    auto &records = result.records;
-    records.resize(2 + count);
     std::vector<NodeInfo> info(count);
-    const auto escape = BuildEscapeLinks(tree.nodes);
     for (uint32_t end = count; end > 0; --end) {
         const auto &node = tree.nodes[end - 1];
         auto &entry = info[end - 1];
@@ -86,40 +64,98 @@ PhysicsRayIndex PackPhysicsRayIndexTree(const spatial::Bvh &tree, const std::vec
             entry.primitives = info[node.first].primitives + info[node.second].primitives;
         }
     }
-    for (uint32_t index = 0; index < count; ++index) {
-        const auto &node = tree.nodes[index];
-        records[2 + index] = {node.first, node.second, escape[index], 0};
+    auto &records = result.records;
+    records.reserve(2 + count + (ordered.size() + 3) / 4 + (planeIds.size() + 3) / 4 + count / 2 + 16);
+    records.resize(2 + count);
+    // Preorder keeps each subtree contiguous. The packed escape links also
+    // mark our batch boundaries, so no second copy of those links is needed.
+    if (count)
+        records[2][2] = count;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &node = tree.nodes[i];
+        auto &row = records[2 + i];
+        row[0] = node.first;
+        row[1] = node.second;
+        if (!(node.second & spatial::kBvhLeafBit)) {
+            records[2 + node.first][2] = node.second;
+            records[2 + node.second][2] = row[2];
+        }
     }
 
     const auto order = AppendIndices(records, ordered);
     const auto planes = AppendIndices(records, planeIds);
     records[0] = {2, order, planes, static_cast<uint32_t>(planeIds.size())};
 
-    std::vector<RefitLevels> batches;
-    if (count > 0) {
-        RefitLevels upper(info.front().height + 1);
-        ScheduleSubtrees(tree.nodes, info, escape, 0, batches, upper);
-        result.refitSubtrees = static_cast<uint32_t>(batches.size());
-        result.refitRoot = result.refitSubtrees > 1;
-        if (result.refitRoot)
-            batches.push_back(std::move(upper));
-    }
-
-    const auto batchStart = static_cast<uint32_t>(records.size());
-    records[1] = {count, batchStart, result.refitSubtrees, static_cast<uint32_t>(result.refitRoot)};
-    records.resize(records.size() + batches.size());
-    for (size_t batch = 0; batch < batches.size(); ++batch) {
-        auto &levels = batches[batch];
-        levels.erase(std::remove_if(levels.begin(), levels.end(), [](const auto &level) { return level.empty(); }),
-                     levels.end());
-        const auto levelStart = static_cast<uint32_t>(records.size());
-        records.resize(records.size() + levels.size());
-        records[batchStart + batch] = {levelStart, static_cast<uint32_t>(levels.size()), 0, 0};
-        for (size_t level = 0; level < levels.size(); ++level) {
-            const auto offset = AppendIndices(records, levels[level]);
-            records[levelStart + level] = {offset, static_cast<uint32_t>(levels[level].size()), 0, 0};
+    for (uint32_t i = 0; i < count;) {
+        if (info[i].primitives <= RefitSubtreeSize) {
+            ++result.refitSubtrees;
+            i = records[2 + i][2];
+        } else {
+            ++i;
         }
     }
+    result.refitRoot = result.refitSubtrees > 1;
+    const auto batchStart = static_cast<uint32_t>(records.size());
+    records[1] = {count, batchStart, result.refitSubtrees, static_cast<uint32_t>(result.refitRoot)};
+    records.resize(records.size() + result.refitSubtrees + result.refitRoot);
+
+    // Count the nodes at each height and pack them directly into the final
+    // buffer. Retain ascending node order within a level and skip empty levels.
+    struct Level
+    {
+        uint32_t offset = 0;
+        uint32_t size = 0;
+    };
+    std::vector<Level> levels(count ? info.front().height + 1 : 0);
+    uint32_t batch = batchStart;
+    const auto emit = [&](uint32_t begin, uint32_t end, bool upper) {
+        const auto visit = [&](auto &&fn) {
+            for (auto i = begin; i < end;) {
+                if (upper && info[i].primitives <= RefitSubtreeSize) {
+                    i = records[2 + i][2];
+                } else {
+                    fn(i, levels[info[i].height]);
+                    ++i;
+                }
+            }
+        };
+        const auto height = info[begin].height + 1;
+        std::fill_n(levels.begin(), height, Level{});
+        visit([](uint32_t, Level &level) { ++level.size; });
+        uint32_t active = 0;
+        for (uint32_t h = 0; h < height; ++h)
+            active += levels[h].size != 0;
+        const auto start = static_cast<uint32_t>(records.size());
+        records[batch++] = {start, active, 0, 0};
+        records.resize(records.size() + active);
+        uint32_t slot = start;
+        auto words = static_cast<uint32_t>(records.size());
+        for (uint32_t h = 0; h < height; ++h) {
+            auto &level = levels[h];
+            if (!level.size)
+                continue;
+            records[slot++] = {words, level.size, 0, 0};
+            level.offset = words;
+            words += (level.size + 3) / 4;
+            level.size = 0;
+        }
+        records.resize(words);
+        visit([&](uint32_t i, Level &level) {
+            const auto pos = level.size++;
+            records[level.offset + pos / 4][pos % 4] = i;
+        });
+    };
+    for (uint32_t i = 0; i < count;) {
+        if (info[i].primitives > RefitSubtreeSize) {
+            ++i;
+            continue;
+        }
+        const auto end = records[2 + i][2];
+        emit(i, end, false);
+        i = end;
+    }
+    if (result.refitRoot)
+        emit(0, count, true);
     return result;
 }
 

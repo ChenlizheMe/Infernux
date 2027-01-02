@@ -52,7 +52,18 @@ class ContactReportReadbackPrefix
   public:
     [[nodiscard]] uint64_t ByteSize(uint64_t availableBytes, uint64_t recordBytes) const noexcept
     {
-        return std::min<uint64_t>(m_records, availableBytes / recordBytes) * recordBytes;
+        return std::min<uint64_t>(std::max(m_records, m_firstTransfer), availableBytes / recordBytes) * recordBytes;
+    }
+
+    void Seed(uint64_t previousRecords, uint32_t capacity, uint64_t addedBodies = 0) noexcept
+    {
+        Observe(previousRecords, capacity);
+        // Rebuilding can also wake existing contacts. A preceding single point
+        // can turn into a four-point manifold even without a net new body.
+        // Keep this larger allowance for one transfer only (at most 24 KiB).
+        const uint64_t count = std::min<uint64_t>(previousRecords, capacity);
+        const auto reserve = 4 * std::min<uint64_t>(std::max(count, addedBodies), 64);
+        m_firstTransfer = static_cast<uint32_t>(std::min<uint64_t>(capacity, count + reserve));
     }
 
     [[nodiscard]] static bool Fits(uint32_t count, uint64_t readbackBytes, uint64_t recordBytes) noexcept
@@ -62,28 +73,26 @@ class ContactReportReadbackPrefix
 
     void Observe(uint64_t observed, uint32_t capacity) noexcept
     {
+        m_firstTransfer = 0;
         const auto count = static_cast<uint32_t>(std::min<uint64_t>(observed, capacity));
-        if (m_records < count) {
-            while (m_records < count)
-                m_records = static_cast<uint32_t>(std::min<uint64_t>(2ull * m_records, capacity));
-            m_quietStreak = 0;
-            m_windowPeak = count;
-            return;
-        }
-        m_windowPeak = std::max(m_windowPeak, count);
-        if (m_records > 64u && uint64_t{count} * 4ull <= m_records) {
+        // A few extra contacts beyond the current receipt cost another queue
+        // submission and wait. Leave bounded headroom before crossing a block,
+        // without doubling the transfer for a marginal increase.
+        constexpr uint64_t block = 64;
+        const uint64_t padded = count + std::min<uint64_t>(count / 4, block);
+        const auto desired = static_cast<uint32_t>(
+            std::min<uint64_t>(capacity, std::max(block, ((padded + block - 1) / block) * block)));
+        if (desired < m_records) {
+            m_windowPeak = std::max(m_windowPeak, desired);
             if (++m_quietStreak >= 32u) {
-                uint32_t target = 64u;
-                const uint64_t desired = std::min<uint64_t>(uint64_t{m_windowPeak} * 2ull, capacity);
-                while (target < desired)
-                    target = static_cast<uint32_t>(std::min<uint64_t>(2ull * target, capacity));
-                m_records = std::min(m_records, target);
+                m_records = m_windowPeak;
                 m_quietStreak = 0;
                 m_windowPeak = 0;
             }
         } else {
+            m_records = desired;
             m_quietStreak = 0;
-            m_windowPeak = count;
+            m_windowPeak = 0;
         }
     }
 
@@ -99,6 +108,7 @@ class ContactReportReadbackPrefix
 
   private:
     uint32_t m_records = 64;
+    uint32_t m_firstTransfer = 0;
     uint32_t m_quietStreak = 0;
     uint32_t m_windowPeak = 0;
 };

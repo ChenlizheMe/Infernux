@@ -35,7 +35,7 @@ struct SceneRenderGraph::BackendState
     vk::ResourceHandle viewportOutputDepth;
     std::unordered_map<std::string, vk::ResourceHandle> graphWorkTransientTextures;
     std::vector<std::pair<vk::ResourceHandle, size_t>> graphBufferImports;
-    std::vector<std::pair<vk::ResourceHandle, const rhi::ComputeBuffer *>> materialBufferImports;
+    std::vector<std::pair<vk::ResourceHandle, size_t>> materialBufferImports;
     std::unordered_map<std::string, ScenePassRenderCallback> pythonCallbacks;
     struct DeferredColorScope
     {

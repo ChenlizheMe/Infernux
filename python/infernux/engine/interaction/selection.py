@@ -3,9 +3,26 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import IntEnum
 from typing import Callable, Iterable, Optional, Sequence
 
 from .descriptors import SelectionDomain, SelectionSnapshot, SelectionTarget
+
+
+class ScenePickMode(IntEnum):
+    REPLACE = 0
+    TOGGLE = 1
+    EXTEND = 2
+
+
+def scene_pick_root(obj):
+    """Only linked prefab members delegate a Scene click to their instance."""
+    root = obj
+    while obj is not None and obj.prefab_guid:
+        if obj.prefab_root:
+            root = obj
+        obj = obj.get_parent()
+    return root
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,6 +237,41 @@ class SelectionService:
             record_history=record_history,
         )
 
+    def modify_scene_pick(self, hit, mode: ScenePickMode) -> bool:
+        """Apply a modified viewport click without cycling through occluded objects."""
+        from infernux.lib import SceneManager
+
+        ids = self.scene_object_ids()
+        primary = self.primary_scene_object_id()
+        root = scene_pick_root(hit)
+        if mode == ScenePickMode.TOGGLE:
+            # Clicking a member can deselect its selected prefab as a whole.
+            path = set()
+            node = hit
+            while node is not None:
+                path.add(node.id)
+                if root.prefab_root and node.id == root.id:
+                    break
+                node = node.get_parent()
+            if not path.isdisjoint(ids):
+                retained = tuple(oid for oid in ids if oid not in path)
+                return self.replace_scene_objects(
+                    retained, owner_id="scene_view",
+                    primary_object_id=primary if primary in retained else 0,
+                    anchor_object_id=self.snapshot.anchor.scene_object_id(),
+                )
+        elif primary == hit.id:
+            return self.replace_scene_objects((oid for oid in ids if oid != primary), owner_id="scene_view")
+
+        # Shift on a selected non-active item changes the pivot without
+        # dropping the rest. Within the active prefab, select the actual hit.
+        active = SceneManager.instance().find_runtime_object_by_id(primary) if primary else None
+        target = hit if active and scene_pick_root(active).id == root.id else root
+        return self.replace_scene_objects(
+            (*ids, target.id), owner_id="scene_view",
+            primary_object_id=target.id, anchor_object_id=target.id,
+        )
+
     def range_select_scene_object(
         self,
         object_id: int,
@@ -231,12 +283,34 @@ class SelectionService:
         object_id = int(object_id)
         if object_id <= 0:
             return self.clear(reason=reason, record_history=record_history)
-        return self.range_select(
-            SelectionTarget.scene_object(object_id),
-            owner_id=owner_id,
-            reason=reason,
-            record_history=record_history,
-        )
+        target = SelectionTarget.scene_object(object_id)
+        before = self._snapshot
+        ordered = self._ordered_targets.get(owner_id, ())
+        if before.domain is not SelectionDomain.SCENE_OBJECT or len(before.targets) < 2:
+            return self.range_select(target, owner_id=owner_id, reason=reason, record_history=record_history)
+
+        # Ctrl can leave holes. Shift extends the nearer end without filling
+        # those holes. Clicking inside a range moves the last active end.
+        rows = {item: i for i, item in enumerate(ordered)}
+        visible = [rows[item] for item in before.targets if item in rows]
+        if not visible or target not in rows:
+            return self.select(target, owner_id=owner_id, reason=reason, record_history=record_history)
+        if target == before.primary:
+            return False
+        first, last = min(visible), max(visible)
+        index = rows[target]
+        forward = rows.get(before.primary, index) < index
+        if target not in before.targets:
+            edge = first if index < first or (index < last and forward) else last
+            lo, hi = sorted((edge, index))
+            targets = before.targets + ordered[lo:hi + 1]
+            anchor = before.anchor
+        else:
+            anchor = ordered[last if forward else first]
+            lo, hi = sorted((rows[anchor], index))
+            targets = ordered[lo:hi + 1]
+        return self.replace(targets, owner_id=owner_id, primary=target, anchor=anchor,
+                            reason=reason, record_history=record_history)
 
     def replace_scene_objects(
         self,
@@ -288,9 +362,10 @@ class SelectionService:
         if additive and before.domain is SelectionDomain.SCENE_OBJECT:
             targets = tuple(dict.fromkeys(before.targets + targets))
             anchor = before.anchor if before.anchor in targets else None
+            primary = before.primary
         else:
             anchor = None
-        primary = targets[-1] if targets else None
+            primary = targets[0] if targets else None
         return self.replace(
             targets,
             owner_id=owner_id if targets else "",
@@ -373,7 +448,7 @@ class SelectionService:
         targets = list(before.targets)
         if target in targets:
             targets.remove(target)
-            primary = targets[-1] if targets else None
+            primary = before.primary if before.primary in targets else (targets[-1] if targets else None)
             anchor = before.anchor if before.anchor in targets else primary
         else:
             targets.append(target)

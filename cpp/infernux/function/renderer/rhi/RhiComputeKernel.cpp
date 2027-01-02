@@ -501,7 +501,10 @@ ComputeKernel::PreparedDispatch ComputeKernel::CaptureDispatch(
     PreparedDispatch result;
     result.kernel = shared_from_this();
     result.bufferSlices = std::move(bufferSlices);
-    result.allocations.reserve(buffers.size());
+    // An indirect argument occupies one additional entry in both arrays.
+    const size_t storageCount = buffers.size() + indirectArguments.has_value();
+    result.allocations.reserve(storageCount);
+    result.states.reserve(storageCount);
     for (size_t index = 0; index < buffers.size(); ++index) {
         const auto &buffer = buffers[index];
         if (buffer->IsFrozen() &&
@@ -903,13 +906,16 @@ ComputeKernel::PreparedBatch ComputeKernel::PrepareBatch(ComputeHost &host, std:
             result.writtenBuffers.push_back(allocation);
         use.indirectEpoch = indirectEpoch;
     };
+    size_t maxBindings = 0;
     for (const auto &dispatch : dispatches) {
         if (!dispatch.kernel || !dispatch.kernel->m_host.SharesServicesWith(host))
             throw std::invalid_argument("Compute batch kernels must belong to its host");
+        maxBindings = std::max(maxBindings, dispatch.buffers.size() + dispatch.indirectArguments.has_value());
         useKernel(dispatch.kernel);
     }
 
     std::vector<AllocationUse *> bindings;
+    bindings.reserve(maxBindings);
     bool followsBlock = false;
     const auto appendInline = [&](ComputeDispatchDesc &dispatch) {
         auto prepared = dispatch.kernel->CaptureDispatch(
@@ -1012,8 +1018,17 @@ void ComputeKernel::PrepareValues(const PreparedBatch &batch, std::vector<Buffer
                             [allocation](const auto &item) { return item.allocation.get() == allocation; });
     };
     const auto include = [&](const auto &allocation) {
-        if (find(allocation.get()) == values.end())
-            values.push_back({allocation, allocation->m_initialized, allocation->m_written});
+        // Submission only unions ranges. A fully covered allocation cannot
+        // change either set, even across batches submitted together.
+        const auto size = allocation->GetByteSize();
+        if (intervals::Contains(allocation->m_initialized, 0, size) &&
+            intervals::Contains(allocation->m_written, 0, size))
+            return;
+        if (find(allocation.get()) != values.end())
+            return;
+        if (values.empty())
+            values.reserve(batch.updatedBuffers.size() + batch.writtenBuffers.size());
+        values.push_back({allocation, allocation->m_initialized, allocation->m_written});
     };
     for (const auto &buffer : batch.updatedBuffers)
         include(buffer);
@@ -1029,7 +1044,10 @@ void ComputeKernel::PrepareValues(const PreparedBatch &batch, std::vector<Buffer
         if (!copy.preserveInitialization &&
             !intervals::Contains(source, region.sourceOffset, region.sourceOffset + region.byteSize))
             throw std::invalid_argument("Compute copy source lacks a prior accepted complete writer");
-        auto &target = *find(copy.destination.get());
+        const auto destination = find(copy.destination.get());
+        if (destination == values.end())
+            return;
+        auto &target = *destination;
         if (copy.preserveInitialization) {
             const auto proven =
                 intervals::Intersect(source, {{region.sourceOffset, region.sourceOffset + region.byteSize}});
@@ -1044,20 +1062,23 @@ void ComputeKernel::PrepareValues(const PreparedBatch &batch, std::vector<Buffer
     for (const auto &copy : batch.preservation)
         applyCopy(copy);
     for (const auto &update : batch.updates) {
-        auto &target = *find(update.allocation.get());
-        intervals::Add(target.initialized, update.offset, update.offset + update.data.size());
-        intervals::Add(target.written, update.offset, update.offset + update.data.size());
+        if (const auto target = find(update.allocation.get()); target != values.end()) {
+            intervals::Add(target->initialized, update.offset, update.offset + update.data.size());
+            intervals::Add(target->written, update.offset, update.offset + update.data.size());
+        }
     }
     std::vector<Transfer::Prefix> prefixes;
     const auto require = [&](Allocation allocation, uint64_t begin, uint64_t end, Transfer::Requirement kind) {
         Transfer::Check(known(allocation), begin, end, kind);
     };
     const auto initialize = [&](Allocation allocation, uint64_t begin, uint64_t end) {
-        intervals::Add(find(allocation)->initialized, begin, end);
+        if (const auto target = find(allocation); target != values.end())
+            intervals::Add(target->initialized, begin, end);
     };
     const auto readPrefix = [&](const auto &wanted) { RequirePrefix(prefixes, wanted); };
     const auto write = [&](Allocation allocation) {
-        intervals::Add(find(allocation)->written, 0, allocation->GetByteSize());
+        if (const auto target = find(allocation); target != values.end())
+            intervals::Add(target->written, 0, allocation->GetByteSize());
         InvalidatePrefixes(prefixes, allocation);
     };
     const auto publishPrefix = [&](const auto &prefix) { prefixes.push_back(prefix); };
@@ -1081,9 +1102,10 @@ void ComputeKernel::PrepareValues(const PreparedBatch &batch, std::vector<Buffer
         for (const auto &buffer : transfer.buffers) {
             if (!buffer.written)
                 continue;
-            auto &target = *find(buffer.allocation);
-            intervals::Add(target.initialized, buffer.initialized);
-            intervals::Add(target.written, 0, buffer.allocation->GetByteSize());
+            if (const auto target = find(buffer.allocation); target != values.end()) {
+                intervals::Add(target->initialized, buffer.initialized);
+                intervals::Add(target->written, 0, buffer.allocation->GetByteSize());
+            }
             InvalidatePrefixes(prefixes, buffer.allocation);
         }
         prefixes.insert(prefixes.end(), transfer.producedPrefixes.begin(), transfer.producedPrefixes.end());
@@ -2523,6 +2545,13 @@ void ComputeWorkRecipe::ValidateStorageAliases(const std::vector<uint64_t> &iden
 {
     if (identities.size() != m_slots.size())
         throw std::invalid_argument("Compute work requires one storage identity per slot");
+    // Construction already checked every same-slot conflict. Binding can
+    // only introduce a new one when two slots share nonzero storage.
+    auto storage = identities;
+    std::sort(storage.begin(), storage.end());
+    const auto bound = std::upper_bound(storage.begin(), storage.end(), uint64_t{0});
+    if (std::adjacent_find(bound, storage.end()) == storage.end())
+        return;
     for (const auto &dispatch : m_dispatches)
         ValidateWorkAliases(dispatch, identities);
     ValidateWorkIsolation(m_slots, m_ports, m_dispatches, identities);
@@ -2589,6 +2618,7 @@ ComputeWorkRecipe::ComputeWorkRecipe(ComputeHost &host, std::vector<ComputeWorkS
         }
     }
     std::vector<PrefixValue<uint32_t>> prefixes;
+    std::vector<ComputeBufferAccess> accesses;
     for (const auto &dispatch : m_dispatches) {
         if (!dispatch.kernel || !dispatch.kernel->GetHost().SharesServicesWith(m_host))
             throw std::invalid_argument("Compute work kernels must share its host");
@@ -2605,7 +2635,8 @@ ComputeWorkRecipe::ComputeWorkRecipe(ComputeHost &host, std::vector<ComputeWorkS
                 throw std::invalid_argument("Compute texture domain requires a reflected 2D or 3D graph texture: " +
                                             dispatch.textureDomain);
         }
-        std::vector<ComputeBufferAccess> accesses;
+        accesses.clear();
+        accesses.reserve(dispatch.bindings.size());
         for (const auto &binding : dispatch.bindings) {
             validateRange(binding.range);
             accesses.push_back(binding.access);
@@ -2895,8 +2926,10 @@ void ComputeWorkInstance::AppendDispatches(std::vector<ComputeDispatchDesc> &dis
         if (operation.indirectArguments)
             dispatch.indirectArguments = ComputeIndirectArguments{m_buffers[operation.indirectArguments->slot],
                                                                   operation.indirectArguments->offset};
+        const size_t storageCount = operation.bindings.size() + operation.indirectArguments.has_value();
         dispatch.buffers.reserve(operation.bindings.size());
-        dispatch.bufferAccesses.reserve(operation.bindings.size());
+        dispatch.bufferAccesses.reserve(storageCount);
+        dispatch.proof->reads.reserve(storageCount);
         for (uint32_t index = 0; index < operation.bindings.size(); ++index) {
             const auto &binding = operation.bindings[index];
             dispatch.buffers.push_back(m_buffers[binding.range.slot]);

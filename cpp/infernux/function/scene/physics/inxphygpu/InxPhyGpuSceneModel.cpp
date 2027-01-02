@@ -21,6 +21,7 @@
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <tuple>
@@ -677,14 +678,18 @@ InxPhyGpuSceneCapture PrepareInxPhyGpuSceneActor(const PhysicsActorAuthoring &au
                                                             art.bind};
         }
     }
-    source.colliders.reserve(author.surfaces.size());
-    result.surfaces.reserve(author.surfaces.size());
+    std::vector<InxPhyGpuSceneCollider> colliders;
+    std::vector<InxPhyGpuSceneSurfaceIdentity> surfaces;
+    colliders.reserve(author.surfaces.size());
+    surfaces.reserve(author.surfaces.size());
     for (const auto &surface : author.surfaces) {
-        source.colliders.push_back({surface.colliderId, surface.generation, surface.layer, surface.collisionMask,
-                                    surface.friction, surface.sensor, surface.restitution, surface.frictionCombine,
-                                    surface.bounceCombine});
-        result.surfaces.push_back({surface.target, surface.gameObjectId, surface.colliderId, surface.generation});
+        colliders.push_back({surface.colliderId, surface.generation, surface.layer, surface.collisionMask,
+                             surface.friction, surface.sensor, surface.restitution, surface.frictionCombine,
+                             surface.bounceCombine});
+        surfaces.push_back({surface.target, surface.gameObjectId, surface.colliderId, surface.generation});
     }
+    source.colliders = std::move(colliders);
+    result.surfaces = std::move(surfaces);
     return result;
 }
 
@@ -700,15 +705,17 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
     GeometryCache cache;
     std::vector<uint32_t> firstGeometry;
     firstGeometry.reserve(actors.size() + 1);
-    bodies.reserve(actors.size());
     std::unordered_map<uint64_t, uint32_t> actorIndexByObjectId;
     // Most topology changes involve independent rigid bodies. Only an
     // articulated child needs the reverse lookup for resolving its parent.
-    size_t surfaceCount = 0;
-    bool needsParentRows = false;
+    size_t surfaceCount = 0, freeBodies = 0, kinematicBodies = 0;
+    bool independent = true, needsParentRows = false;
     for (const auto &actor : actors) {
-        surfaceCount += actor.colliders.size();
+        surfaceCount += actor.localLeaves ? actor.localLeaves->size() : actor.colliders.size();
+        independent &= !actor.articulation && !(actor.mass && actor.kinematic);
         needsParentRows |= actor.articulation && actor.articulation->parentObjectId != 0;
+        freeBodies += actor.mass && !actor.kinematic;
+        kinematicBodies += actor.kinematic;
     }
     if (needsParentRows) {
         actorIndexByObjectId.reserve(actors.size());
@@ -717,14 +724,22 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
                 actorIndexByObjectId.emplace(actors[index].objectId, index);
         }
     }
-    geometries.reserve(surfaceCount);
+    // Scene constraints bind after the model is compiled. Only articulated
+    // links can require reordering the independent rigid-body rows.
+    std::optional<InxPhyGpuRigidModelBuilder> rigid;
+    if (independent) {
+        rigid.emplace(actors.size(), freeBodies, kinematicBodies, surfaceCount);
+    } else {
+        bodies.reserve(actors.size());
+        geometries.reserve(surfaceCount);
+    }
     collision.reserve(surfaceCount);
     result.geometries.reserve(surfaceCount);
     std::vector<PhysicsShapeLeaf> leaves;
     leaves.reserve(8);
 
     for (uint32_t index = 0; index < actors.size(); ++index) {
-        firstGeometry.push_back(static_cast<uint32_t>(geometries.size()));
+        firstGeometry.push_back(static_cast<uint32_t>(collision.size()));
         const auto &actor = actors[index];
         const auto center = Vector(JPH::RVec3(actor.shape->GetCenterOfMass()));
         ModelBodyDefinition body{};
@@ -789,13 +804,19 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
                                          1.0f / mass.inverse.GetZ()};
                 body.mass = mass.mass;
                 body.gravityCompensation = 1.0f - actor.gravityFactor;
-                body.joints.push_back({ModelJointType::Free});
+                if (!rigid)
+                    body.joints.push_back({ModelJointType::Free});
             }
         }
-        bodies.push_back(std::move(body));
+        if (rigid)
+            rigid->AddBody(body, actor.mass.has_value());
+        else
+            bodies.push_back(std::move(body));
 
-        CollectPhysicsShapeLeavesInto(*actor.shape, static_cast<uint32_t>(actor.colliders.size()), leaves);
-        for (const auto &[leaf, member] : leaves) {
+        if (!actor.localLeaves)
+            CollectPhysicsShapeLeavesInto(*actor.shape, static_cast<uint32_t>(actor.colliders.size()), leaves);
+        const auto &localLeaves = actor.localLeaves ? *actor.localLeaves : leaves;
+        for (const auto &[leaf, member] : localLeaves) {
             const auto &surface = actor.colliders[member];
             auto &shape = collision.emplace_back();
             const auto kind = CookGeometry(leaf, shape, cache);
@@ -816,16 +837,20 @@ InxPhyGpuSceneModel BuildInxPhyGpuSceneModel(const std::vector<InxPhyGpuSceneAct
                 rotation *= glm::quat(halfRoot, -halfRoot, 0.0f, 0.0f);
             }
             const auto offset = Vector(leaf.mShapePositionCOM);
-            geometries.push_back(
-                {index, kind, 1u << surface.layer, surface.collisionMask, Pose(center + offset, rotation)});
+            const ModelGeometryDefinition geometry{index, kind, 1u << surface.layer, surface.collisionMask,
+                                                   Pose(center + offset, rotation)};
+            if (rigid)
+                rigid->AddGeometry(geometry);
+            else
+                geometries.push_back(geometry);
             result.geometries.push_back({surface, shape.subShape, member, leaf.mShape, offset, localRotation});
         }
     }
-    firstGeometry.push_back(static_cast<uint32_t>(geometries.size()));
-    result.model = BuildInxPhyGpuModel(bodies, geometries);
+    firstGeometry.push_back(static_cast<uint32_t>(collision.size()));
+    result.model = rigid ? rigid->Finish() : BuildInxPhyGpuModel(bodies, geometries);
     BindSceneJoints(result, actors, joints);
     std::set<std::pair<uint32_t, uint32_t>> ignored;
-    for (size_t index = 0; index < actors.size(); ++index) {
+    for (size_t index = 0; index < bodies.size(); ++index) {
         const uint32_t parentIdx = bodies[index].parent;
         if (parentIdx == NoModelIndex)
             continue;

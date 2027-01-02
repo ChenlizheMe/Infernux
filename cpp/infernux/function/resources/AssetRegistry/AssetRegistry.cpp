@@ -1612,6 +1612,12 @@ bool AssetRegistry::IsLoaded(const std::string &guid) const
     return m_loadedAssets.count(guid) > 0;
 }
 
+bool AssetRegistry::IsVersionLoaded(const std::string &guid, uint64_t runtimeVersion) const
+{
+    const auto found = m_loadedAssets.find(guid);
+    return found != m_loadedAssets.end() && found->second.version == runtimeVersion;
+}
+
 ResourceType AssetRegistry::GetAssetType(const std::string &guid) const
 {
     auto it = m_loadedAssets.find(guid);

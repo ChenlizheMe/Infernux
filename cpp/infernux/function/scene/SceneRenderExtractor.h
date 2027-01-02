@@ -3,8 +3,11 @@
 #include "SceneEnvironment.h"
 #include "SceneRenderer.h"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace infernux
@@ -31,6 +34,9 @@ class SceneRenderExtractor final
 
     using PrepareMaterial = std::function<void(const std::shared_ptr<InxMaterial> &)>;
     static void SetMaterialPreparation(PrepareMaterial prepare);
+    /// Only valid inside preparation of the current source list. Every new
+    /// extraction revalidates the first material for each selected program.
+    [[nodiscard]] static bool HasPreparedMeshProgram(const InxMaterial &material);
     static void PrepareSceneMaterials(const Scene &scene);
     void SetAspectRatio(float aspect);
 
@@ -65,17 +71,23 @@ class SceneRenderExtractor final
         std::shared_ptr<rhi::ComputeBuffer> vertexPublication;
     };
 
-    void CollectRenderables(RenderWorldFrame &frame);
+    void CollectRenderables(RenderWorldFrame &frame, const std::vector<MeshRenderer *> &active);
     RenderPoseBinding CaptureDevicePose(const MeshRenderer &renderer);
     void CaptureDevicePoseInto(const MeshRenderer &renderer, RenderPoseBinding &out);
     void CaptureCachedDevicePoseInto(const SceneRenderSource &source, RenderPoseBinding &out);
-    void CapturePrimaryView(RenderWorldFrame &frame, Camera *camera);
     void CaptureViews(RenderWorldFrame &frame, Camera *primary, bool includeEditorView);
     bool CaptureMeshPublications(RenderWorldFrame &frame);
-    void CaptureMaterialPublications(RenderWorldFrame &frame);
+    void RefreshMaterialPublications(RenderWorldFrame &frame);
+    void CaptureMaterialPublications(RenderWorldFrame &frame, bool collected);
     void CaptureLighting(RenderWorldFrame &frame);
+    enum class Source
+    {
+        Editor,
+        CameraPreview,
+        Runtime
+    };
     size_t ExtractSourceFrame(RenderWorldSnapshot &publication, Camera *primary, uint64_t worldId,
-                              uint64_t completedWorldFrame, uint64_t simulationEpoch, bool includeEditorView,
+                              uint64_t completedWorldFrame, uint64_t simulationEpoch, Source sourceKind,
                               PausedAuthorProvenance pausedAuthor = {});
     void SortRenderables(RenderWorldFrame &frame);
     void UpdateCachedRenderableTransforms(RenderWorldFrame &frame);
@@ -97,6 +109,10 @@ class SceneRenderExtractor final
     uint64_t m_observedMeshBufferDirtyRevision = 0;
     std::vector<size_t> m_nonPoseRenderableIndices;
     std::vector<std::shared_ptr<InxMaterial>> m_cachedUniqueMaterials;
+    std::vector<MeshRenderer *> m_activeScratch;
+    std::vector<Transform *> m_cpuPoseScratch;
+    std::vector<std::string> m_observedMaterialKeys;
+    std::unordered_set<std::string> m_observedMaterialAssets;
     uint64_t m_cachedMaterialListStructure = 0;
     uint64_t m_cachedMaterialListContent = 0;
     uint64_t m_poseRevision = 0;
@@ -111,7 +127,17 @@ class SceneRenderExtractor final
     uint64_t m_lightingGeneration = 0;
     bool m_materialPublicationsChanged = false;
     bool m_materialAssetPublicationsChanged = false;
-    std::unordered_map<const InxMaterial *, std::weak_ptr<InxMaterial>> m_lastMaterialPublications;
+    struct MaterialPublication
+    {
+        std::weak_ptr<InxMaterial> value;
+        size_t sourceIndex = SIZE_MAX;
+        size_t firstProxy = SIZE_MAX;
+        size_t firstDraw = SIZE_MAX;
+    };
+    std::unordered_map<const InxMaterial *, MaterialPublication> m_lastMaterialPublications;
+    // Intrusive indices into an unchanged draw layout, never pointers into a recycled frame.
+    std::vector<size_t> m_nextMaterialProxy;
+    std::vector<size_t> m_nextMaterialDraw;
     struct ParameterPublication
     {
         std::weak_ptr<const RendererParameterBlock> source;

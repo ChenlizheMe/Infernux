@@ -145,7 +145,7 @@ CameraDrawCallResult SceneRenderer::BuildDrawCallsForCamera(const RenderViewData
     }
     std::shared_ptr<CameraCullCache> cacheOwner = cacheRing.latest;
     CameraCullCache *cameraCache = cacheOwner.get();
-    auto assignDrawCallFast = [](DrawCall &dst, const DrawCall &src, bool frustumVisible) {
+    auto assignDrawCallFast = [](DrawCall &dst, const DrawCall &src) {
         dst.indexStart = src.indexStart;
         dst.indexCount = src.indexCount;
         dst.vertexStart = src.vertexStart;
@@ -164,7 +164,7 @@ CameraDrawCallResult SceneRenderer::BuildDrawCallsForCamera(const RenderViewData
         dst.layerMask = src.layerMask;
         dst.surfaceId = src.surfaceId;
         dst.identity = src.identity;
-        dst.frustumVisible = frustumVisible;
+        dst.frustumVisible = true;
         dst.castsShadows = src.castsShadows;
         dst.receivesShadows = src.receivesShadows;
         dst.isStatic = src.isStatic;
@@ -188,6 +188,21 @@ CameraDrawCallResult SceneRenderer::BuildDrawCallsForCamera(const RenderViewData
         dst.forceBufferUpdate = src.forceBufferUpdate;
         dst.allowTransparentInstancing = src.allowTransparentInstancing;
     };
+    constexpr size_t kRenderContextAppendSlack = 32;
+    const auto gatherVisibleDraws = [&] {
+        auto &draws = cameraCache->visibleDrawCalls;
+        const auto &indices = cameraCache->visibleDrawCallSourceIndices;
+        if (draws.capacity() < indices.size())
+            draws.reserve(indices.size() + kRenderContextAppendSlack);
+        const size_t common = std::min(draws.size(), indices.size());
+        for (size_t i = 0; i < common; ++i)
+            assignDrawCallFast(draws[i], cachedResult.drawCalls[indices[i]]);
+        for (size_t i = common; i < indices.size(); ++i) {
+            draws.push_back(cachedResult.drawCalls[indices[i]]);
+            draws.back().frustumVisible = true;
+        }
+        draws.resize(indices.size());
+    };
     auto retainVisibleList = [&] {
         // The visible list lives in the cull cache, not in RenderWorldFrame.
         // A submitted render graph may still borrow it when its camera or
@@ -207,8 +222,9 @@ CameraDrawCallResult SceneRenderer::BuildDrawCallsForCamera(const RenderViewData
     const bool frustumMatches = cameraCache->frustumCulling == m_frustumCulling;
     const bool viewProjectionMatches =
         std::memcmp(&cameraCache->viewProjection, &camera.viewProjection, sizeof(glm::mat4)) == 0;
-    const bool cacheHit =
-        worldMatches && structuralMatches && transformMatches && maskMatches && frustumMatches && viewProjectionMatches;
+    const bool cacheHit = worldMatches && structuralMatches && transformMatches && maskMatches && frustumMatches &&
+                          viewProjectionMatches && cameraCache->worldOwner &&
+                          cameraCache->worldOwner->DrawCalls().drawCalls.size() == cachedResult.drawCalls.size();
 #if INFERNUX_FRAME_PROFILE
     if (cacheHit) {
         m_profileSnapshot.cameraCacheHits += 1.0;
@@ -257,13 +273,8 @@ CameraDrawCallResult SceneRenderer::BuildDrawCallsForCamera(const RenderViewData
             }
         }
         if (cacheHit) {
-            const size_t srcCount = cameraCache->visibleDrawCalls.size();
-            if (next->visibleDrawCalls.size() < srcCount)
-                next->visibleDrawCalls.resize(srcCount);
-            for (size_t i = 0; i < srcCount; ++i)
-                assignDrawCallFast(next->visibleDrawCalls[i], cameraCache->visibleDrawCalls[i],
-                                   cameraCache->visibleDrawCalls[i].frustumVisible);
-            next->visibleDrawCalls.resize(srcCount);
+            // Only the selection survives a content change. Populate the new
+            // slot once, directly from this publication's geometry below.
             next->visibleDrawCallSourceIndices = cameraCache->visibleDrawCallSourceIndices;
             next->worldId = cameraCache->worldId;
             next->structuralRevision = cameraCache->structuralRevision;
@@ -283,18 +294,8 @@ CameraDrawCallResult SceneRenderer::BuildDrawCallsForCamera(const RenderViewData
     }
     if (cacheHit) {
         if (!contentMatches) {
-            if (!cameraCache->usesWorldDrawCalls) {
-                const size_t patchCount =
-                    std::min(cameraCache->visibleDrawCalls.size(), cameraCache->visibleDrawCallSourceIndices.size());
-                for (size_t index = 0; index < patchCount; ++index) {
-                    const size_t sourceIndex = cameraCache->visibleDrawCallSourceIndices[index];
-                    if (sourceIndex >= cachedResult.drawCalls.size())
-                        continue;
-                    DrawCall &destination = cameraCache->visibleDrawCalls[index];
-                    const DrawCall &source = cachedResult.drawCalls[sourceIndex];
-                    assignDrawCallFast(destination, source, destination.frustumVisible);
-                }
-            }
+            if (!cameraCache->usesWorldDrawCalls)
+                gatherVisibleDraws();
             cameraCache->contentRevision = result.worldOwner->ContentRevision();
             cameraCache->poseRevision = result.worldOwner->PoseRevision();
             cameraCache->visibleListRevision = m_nextCameraCullRevision++;
@@ -357,6 +358,7 @@ CameraDrawCallResult SceneRenderer::BuildDrawCallsForCamera(const RenderViewData
 #endif
         const bool sameWorldList = cameraCache->usesWorldDrawCalls && worldMatches && structuralMatches &&
                                    transformMatches && contentMatches && maskMatches;
+        cameraCache->visibleDrawCalls.clear();
         cameraCache->usesWorldDrawCalls = true;
         cameraCache->worldId = result.worldOwner->WorldId();
         cameraCache->structuralRevision = result.worldOwner->StructuralRevision();
@@ -384,18 +386,13 @@ CameraDrawCallResult SceneRenderer::BuildDrawCallsForCamera(const RenderViewData
         return result;
     }
 
-    cameraCache->usesWorldDrawCalls = false;
-
-    constexpr size_t kRenderContextAppendSlack = 32;
     const size_t previousVisibleCount = m_visibleCount.load(std::memory_order_relaxed);
     const size_t reserveTarget =
         (previousVisibleCount > 0 ? previousVisibleCount : cachedResult.drawCalls.size()) + kRenderContextAppendSlack;
-    if (cameraCache->visibleDrawCalls.capacity() < reserveTarget)
-        cameraCache->visibleDrawCalls.reserve(reserveTarget);
-    cameraCache->visibleDrawCallSourceIndices.reserve(reserveTarget);
+    auto &indices = cameraCache->visibleDrawCallSourceIndices;
+    indices.reserve(reserveTarget);
 
     size_t visibleCount = 0;
-    size_t outDrawIndex = 0;
     auto appendRenderable = [&](const RenderProxy &renderable, bool testBounds) {
         const auto &cache = renderable.cache;
         if (!allLayersVisible && (cullingMask & renderable.structural.layerMask) == 0)
@@ -413,17 +410,8 @@ CameraDrawCallResult SceneRenderer::BuildDrawCallsForCamera(const RenderViewData
         const size_t drawCallEnd = std::min(cache.drawCallStart + cache.drawCallCount, cachedResult.drawCalls.size());
         if (cache.drawCallStart >= drawCallEnd)
             return;
-        for (size_t drawCallIndex = cache.drawCallStart; drawCallIndex < drawCallEnd; ++drawCallIndex) {
-            const DrawCall &src = cachedResult.drawCalls[drawCallIndex];
-            if (outDrawIndex < cameraCache->visibleDrawCalls.size()) {
-                assignDrawCallFast(cameraCache->visibleDrawCalls[outDrawIndex], src, true);
-            } else {
-                cameraCache->visibleDrawCalls.push_back(src);
-                cameraCache->visibleDrawCalls.back().frustumVisible = true;
-            }
-            ++outDrawIndex;
-            cameraCache->visibleDrawCallSourceIndices.push_back(drawCallIndex);
-        }
+        for (size_t drawCallIndex = cache.drawCallStart; drawCallIndex < drawCallEnd; ++drawCallIndex)
+            indices.push_back(drawCallIndex);
     };
 
     for (const CoarseCullGroup &group : m_coarseCullGroups) {
@@ -438,7 +426,18 @@ CameraDrawCallResult SceneRenderer::BuildDrawCallsForCamera(const RenderViewData
         for (size_t index = group.proxyStart; index < end; ++index)
             appendRenderable(renderables[index], testBounds);
     }
-    cameraCache->visibleDrawCalls.resize(outDrawIndex);
+    // Extraction emits contiguous draw ranges in proxy order, with all
+    // frustum flags set. An exact unfiltered view can borrow that same list.
+    cameraCache->usesWorldDrawCalls =
+        visibleCount == renderables.size() && indices.size() == cachedResult.drawCalls.size();
+    if (cameraCache->usesWorldDrawCalls) {
+        indices.clear();
+        cameraCache->visibleDrawCalls.clear();
+        result.visibleDrawCallsRef = &cachedResult.drawCalls;
+    } else {
+        gatherVisibleDraws();
+        result.visibleDrawCallsRef = &cameraCache->visibleDrawCalls;
+    }
     m_visibleCount.store(visibleCount, std::memory_order_relaxed);
     cameraCache->worldId = result.worldOwner->WorldId();
     cameraCache->structuralRevision = result.worldOwner->StructuralRevision();
@@ -453,8 +452,8 @@ CameraDrawCallResult SceneRenderer::BuildDrawCallsForCamera(const RenderViewData
     if (m_nextCameraCullRevision == 0)
         m_nextCameraCullRevision = 1;
     cameraCache->worldOwner = result.worldOwner;
-    result.visibleDrawCallsRef = &cameraCache->visibleDrawCalls;
-    retainVisibleList();
+    if (!cameraCache->usesWorldDrawCalls)
+        retainVisibleList();
     result.visibleListRevision = cameraCache->visibleListRevision;
     if (!result.shadowDrawCallsRef && !result.shadowDrawCalls.empty())
         result.shadowListRevision = cameraCache->visibleListRevision;
@@ -462,7 +461,7 @@ CameraDrawCallResult SceneRenderer::BuildDrawCallsForCamera(const RenderViewData
 #if INFERNUX_FRAME_PROFILE
     m_profileSnapshot.buildCameraMs += std::chrono::duration<double, std::milli>(Clock::now() - buildStart).count();
     m_profileSnapshot.buildCameraCalls += 1.0;
-    m_profileSnapshot.drawCalls += static_cast<double>(cameraCache->visibleDrawCalls.size());
+    m_profileSnapshot.drawCalls += static_cast<double>(result.visibleDrawCallsRef->size());
 #endif
     return result;
 }

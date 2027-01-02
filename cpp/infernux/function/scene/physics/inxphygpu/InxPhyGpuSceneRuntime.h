@@ -8,6 +8,7 @@
 #include "../PhysicsContactPublication.h"
 #include "../PhysicsECSStore.h"
 #include "../PhysicsGpuRenderBindings.h"
+#include "../PhysicsInitializationTiming.h"
 #include "../PhysicsJointReaction.h"
 #include "../PhysicsRaycastHit.h"
 #include "../PhysicsShapeState.h"
@@ -42,7 +43,7 @@ struct InxPhyGpuRegisteredBody
     uint32_t bodyId;
     uint64_t shapeRevision;
     PhysicsActorHandle actor{};
-    std::vector<InxPhyGpuSceneSurfaceIdentity> surfaces{}; // Author collider order.
+    ImmutableSceneRows<InxPhyGpuSceneSurfaceIdentity> surfaces{}; // Author collider order.
     PhysicsTargetReference bodyTarget{};
 };
 
@@ -461,10 +462,17 @@ class InxPhyGpuSceneRuntime final
     {
         return m_lastFixedDeviceNs;
     }
-    void PlanInitialFixed(bool hasCommands, bool reportContacts) noexcept
+    [[nodiscard]] const PhysicsSubmissionTiming &SubmissionTiming() const noexcept
     {
-        m_initialFixed =
-            InitialFixed{hasCommands || m_kinematicTargets || !m_pendingWrenchRows.empty(), reportContacts};
+        return m_submissionTiming;
+    }
+    [[nodiscard]] const PhysicsInitializationTiming &InitializationTiming() const noexcept
+    {
+        return m_initializationTiming;
+    }
+    [[nodiscard]] bool HasCapacityHandoff() const noexcept
+    {
+        return !m_capacityHandoffCopies.empty();
     }
     /// Take initialized poses before stepping. A refreshed scene begins at
     /// its previous accepted fixed index. Initialization requires no readback.
@@ -690,6 +698,7 @@ class InxPhyGpuSceneRuntime final
     bool Advance(bool gpu, uint64_t token);
     void Observe();
     bool Submit();
+    void AccountReceipt(const Receipt &receipt, uint64_t finishWallNs);
     void Finish();
     [[nodiscard]] InxPhyGpuFixedPublication CapturePublication(rhi::SubmissionTicket submission) const;
     void RememberRestoredJointState(const InxPhyGpuFixedPublication &publication);
@@ -744,6 +753,7 @@ class InxPhyGpuSceneRuntime final
     std::shared_ptr<rhi::PreparedComputeBatch> m_packet, m_preservation;
     std::shared_ptr<rhi::PreparedComputeBatch> m_failedFixedPacket;
     std::optional<Receipt> m_receipt;
+    std::optional<Receipt> m_initializing;
     std::exception_ptr m_failure;
     std::optional<Operation> m_operation;
     std::vector<InxPhyGpuFixedWorld> m_acceptedWorlds;
@@ -758,13 +768,9 @@ class InxPhyGpuSceneRuntime final
     uint64_t m_lastFixedSubmitNs = 0;
     uint64_t m_lastFixedCompleteNs = 0;
     uint64_t m_lastFixedDeviceNs = 0;
+    PhysicsInitializationTiming m_initializationTiming;
+    PhysicsSubmissionTiming m_submissionTiming;
     Packet m_packetKind = Packet::Initialize;
-    struct InitialFixed
-    {
-        bool hasCommands;
-        bool reportContacts;
-    };
-    std::optional<InitialFixed> m_initialFixed;
     bool m_retiring = false;
     bool m_projectStepFailed = false;
     uint32_t m_quiescentStreak = 0;

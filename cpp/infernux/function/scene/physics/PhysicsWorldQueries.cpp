@@ -867,36 +867,57 @@ PhysicsWorld::CollectCpuPoseReads(const std::vector<Transform *> &requested, boo
     auto &transforms = TransformECSStore::Instance();
     // Inherited author/cache maintenance deliberately reads stored CPU values.
     // A new demand boundary must not promote those existing suppressed reads.
-    if (!IsInitialized() || transforms.IsPhysicsPoseReadSuppressed())
+    if (requested.empty() || !IsInitialized() || transforms.IsPhysicsPoseReadSuppressed())
         return {};
     std::vector<std::pair<Transform *, Rigidbody *>> physical;
-    std::unordered_map<Transform *, uint8_t> visited;
+    // Large render batches often share ancestors. One visit byte per live
+    // slot costs less than a hash node per request, but a small query in a
+    // large store should pay only for the transforms it actually touches.
+    std::vector<uint8_t> visitsBySlot;
+    std::unordered_map<Transform *, uint8_t> sparseVisits;
+    if (transforms.Capacity() / (sizeof(void *) * 3) < requested.size())
+        visitsBySlot.resize(transforms.Capacity());
+    else
+        sparseVisits.reserve(requested.size());
     std::unordered_set<Rigidbody *> selectedBodies;
     auto &physics = PhysicsECSStore::Instance();
     const auto collect = [&](auto &&self, Transform *transform, bool world) -> void {
         if (!transform)
             return;
         const uint8_t bit = world ? 2u : 1u;
-        if (visited[transform] & bit)
+        const auto handle = transform->GetECSHandle();
+        const bool localSlot =
+            !visitsBySlot.empty() && &transform->Store() == &transforms && transforms.IsValid(handle);
+        auto &visits = localSlot ? visitsBySlot[handle.index] : sparseVisits[transform];
+        if (visits & bit)
             return;
-        visited[transform] |= bit;
+        visits |= bit;
         auto *object = transform->GetGameObject();
         if (!object || object->IsDestroying())
             return;
         // Local getters need parent affine data only for a stored world
         // override; ordinary stored local TRS must respect disabled/static
         // nearest-actor barriers instead of querying every higher ancestor.
-        const auto handle = transform->GetECSHandle();
-        if (world || (transforms.IsFrameCacheActiveFor(handle) && transforms.HasFrameCacheWorldPoseOverride(handle)))
-            if (auto *parent = object->GetParent())
-                self(self, parent->GetTransform(), true);
+        const bool needsParent =
+            world || (transforms.IsFrameCacheActiveFor(handle) && transforms.HasFrameCacheWorldPoseOverride(handle));
+        auto *parentObject = object->GetParent();
+        if (needsParent && parentObject)
+            self(self, parentObject->GetTransform(), true);
         auto actorHandle = physics.FindActor(object);
-        while (object && !physics.IsValid(actorHandle)) {
-            object = object->GetParent();
-            actorHandle = physics.FindActor(object);
+        // A world read has already collected every ancestor dependency, including
+        // the nearest inherited actor. Walking that chain from each child again
+        // makes deep presentation hierarchies quadratic. Local reads still need
+        // their nearest-actor barrier, as do skipped parents during teardown.
+        if (!physics.IsValid(actorHandle)) {
+            if (needsParent && parentObject && !parentObject->IsDestroying() && parentObject->GetTransform())
+                return;
+            do {
+                object = object->GetParent();
+                if (!object)
+                    return;
+                actorHandle = physics.FindActor(object);
+            } while (!physics.IsValid(actorHandle));
         }
-        if (!physics.IsValid(actorHandle))
-            return;
         const auto &actor = physics.GetActor(actorHandle);
         auto *body = actor.rigidbody;
         const auto *entry = FindBodyRegistration(actor.bodyId);

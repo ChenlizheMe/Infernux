@@ -810,7 +810,8 @@ void HierarchyPanel::HandleExternalDrop(const std::string &dropType, uint64_t pa
     }
 }
 
-void HierarchyPanel::HandleExternalDropStr(const std::string &dropType, const std::string &payload, uint64_t parentId)
+void HierarchyPanel::HandleExternalDropStr(const std::string &dropType, const std::string &payload, uint64_t parentId,
+                                           uint64_t destinationWorldId)
 {
     // In Prefab Mode, force under prefab root
     if (IsPrefabModeActive() && parentId == 0) {
@@ -821,8 +822,10 @@ void HierarchyPanel::HandleExternalDropStr(const std::string &dropType, const st
 
     if (dropType == "PREFAB_GUID" || dropType == "PREFAB_FILE") {
         const bool isGuid = (dropType == "PREFAB_GUID");
-        ExecuteEditorCommand("scene.instantiate_prefab", ExternalDropCommandArgument(payload, parentId, isGuid),
-                             "drag_drop");
+        auto argument = ExternalDropCommandArgument(payload, parentId, isGuid);
+        if (destinationWorldId)
+            argument += "\t" + std::to_string(destinationWorldId);
+        ExecuteEditorCommand("scene.instantiate_prefab", argument, "drag_drop");
     } else if (dropType == "MODEL_GUID" || dropType == "MODEL_FILE") {
         const bool isGuid = (dropType == "MODEL_GUID");
         ExecuteEditorCommand("scene.create_model", ExternalDropCommandArgument(payload, parentId, isGuid), "drag_drop");
@@ -942,7 +945,7 @@ void HierarchyPanel::RenderReorderSep(InxGUIContext *ctx, const char *sepId, std
 // Multi-drop target helper
 // ════════════════════════════════════════════════════════════════════
 
-void HierarchyPanel::RenderMultiDropTarget(InxGUIContext *ctx, uint64_t parentId)
+void HierarchyPanel::RenderMultiDropTarget(InxGUIContext *ctx, GameObject *parent)
 {
     if (ImGui::GetDragDropPayload() == nullptr)
         return;
@@ -952,13 +955,13 @@ void HierarchyPanel::RenderMultiDropTarget(InxGUIContext *ctx, uint64_t parentId
         // Accept HIERARCHY_GAMEOBJECT (uint64_t payload)
         uint64_t payload = 0;
         if (ctx->AcceptDragDropPayload(DRAG_DROP_TYPE, &payload)) {
-            HandleExternalDrop(DRAG_DROP_TYPE, payload, parentId);
+            HandleExternalDrop(DRAG_DROP_TYPE, payload, parent->GetID());
         }
         // Accept string payloads
         for (const char *dt : {"MODEL_GUID", "MODEL_FILE", "PREFAB_GUID", "PREFAB_FILE", "SCENE_FILE"}) {
             std::string strPayload;
             if (ctx->AcceptDragDropPayload(dt, &strPayload)) {
-                HandleExternalDropStr(dt, strPayload, parentId);
+                HandleExternalDropStr(dt, strPayload, parent->GetID(), parent->GetScene()->GetWorldId());
                 break;
             }
         }
@@ -1088,7 +1091,7 @@ void HierarchyPanel::RenderSceneHeader(InxGUIContext *ctx, Scene *scene)
         ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(dotX, (rootMin.y + rootMax.y) * 0.5f), 3 * dpi,
                                                     ImGui::GetColorU32(EditorThemeRegistry::Color("ROLE_ACCENT")));
     }
-    const bool leftClicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
+    const bool leftClicked = ImGui::IsItemClicked(ImGuiMouseButton_Left) && !ImGui::IsItemToggledOpen();
     if (leftClicked) {
         m_pendingSceneSelectWorldId = worldId;
         ExecuteEditorCommand("scene.set_active", std::to_string(worldId), "pointer");
@@ -1124,6 +1127,11 @@ void HierarchyPanel::RenderSceneHeader(InxGUIContext *ctx, Scene *scene)
             uint64_t draggedWorldId = 0;
             if (ctx->AcceptDragDropPayload(SCENE_DRAG_DROP_TYPE, &draggedWorldId))
                 MoveSceneAdjacent(draggedWorldId, worldId, after);
+        } else if (payloadType && (payloadType->IsDataType("PREFAB_GUID") || payloadType->IsDataType("PREFAB_FILE"))) {
+            const std::string type = payloadType->DataType;
+            std::string reference;
+            if (ctx->AcceptDragDropPayload(type, &reference))
+                HandleExternalDropStr(type, reference, 0, worldId);
         } else {
             uint64_t payload = 0;
             if (ctx->AcceptDragDropPayload(DRAG_DROP_TYPE, &payload))
@@ -1270,12 +1278,14 @@ void HierarchyPanel::RenderFlatItem(InxGUIContext *ctx, const FlatItem &item, fl
         ExecuteEditorCommand("hierarchy.set_expanded", TreeExpandedCommandArgument(objId, isOpen), "pointer");
 
     // ── Selection ───────────────────────────────────────────────
-    if (ctx->IsItemClicked(0)) {
+    if (!toggledOpen && ctx->IsItemClicked(0)) {
         m_selectedSceneWorldId = 0;
         m_pendingSceneSelectWorldId = 0;
         if (m_renameId && m_renameId != objId)
             CancelRename();
         m_pendingSelectId = objId;
+        m_pressedRowMin = ImGui::GetItemRectMin();
+        m_pressedRowMax = ImGui::GetItemRectMax();
         m_pendingCtrl = IsCtrl(ctx);
         m_pendingShift = IsShift(ctx);
     }
@@ -1299,23 +1309,15 @@ void HierarchyPanel::RenderFlatItem(InxGUIContext *ctx, const FlatItem &item, fl
     // Double-click frame selected through the shared editor command path.
     // A rapid expand/collapse gesture on the disclosure arrow is not a row
     // activation. Keep it from leaking into the double-click frame command.
-    if (!toggledOpen && ctx->IsMouseDoubleClicked(0) && ctx->IsItemHovered()) {
+    if (!toggledOpen && ctx->IsMouseDoubleClicked(0) && ctx->IsItemHovered() && !IsShift(ctx) && !IsCtrl(ctx)) {
         ExecuteEditorCommand("scene.frame_selected", std::to_string(objId), "pointer");
     }
 
     // ── Drag source ─────────────────────────────────────────────
     if (ctx->BeginDragDropSource(0)) {
-        // Unity selects an unselected row when its drag actually begins. This
-        // clears a stale selection on the prospective parent, so that row can
-        // display the ordinary neutral hover while the source owns the muted
-        // accent selection.
-        if (m_selIds.count(objId) == 0) {
-            m_selectedSceneWorldId = 0;
-            m_pendingSceneSelectWorldId = 0;
-            if (selectId)
-                selectId(objId);
-            SyncSelectionCache();
-        }
+        // Keep the Inspector target alive while assigning a different row
+        // to one of its object fields. GetDragIds resolves the payload.
+        m_pendingSelectId = 0;
         m_draggedObjectId = objId;
         ctx->SetDragDropPayload(DRAG_DROP_TYPE, objId);
         int n = m_selIds.count(objId) ? m_selCount : 1;
@@ -1327,7 +1329,7 @@ void HierarchyPanel::RenderFlatItem(InxGUIContext *ctx, const FlatItem &item, fl
     }
 
     // ── Drop target on body → reparent as child ─────────────────
-    RenderMultiDropTarget(ctx, objId);
+    RenderMultiDropTarget(ctx, obj);
 
     ctx->PopID();
 }
@@ -1373,13 +1375,11 @@ void HierarchyPanel::VisiblePreRender(InxGUIContext *ctx)
     auto pendingStart = Clock::now();
     if (m_pendingSelectId != 0) {
         if (!ctx->IsMouseButtonDown(0)) {
-            if (!ctx->IsMouseDragging(0)) {
+            if (ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
+                ImGui::IsMouseHoveringRect(m_pressedRowMin, m_pressedRowMax, false)) {
                 uint64_t pid = m_pendingSelectId;
 
-                if (m_pendingCtrl) {
-                    if (toggleId)
-                        toggleId(pid);
-                } else if (m_pendingShift) {
+                if (m_pendingShift) {
                     Scene *scene = SceneManager::Instance().GetActiveScene();
                     // Changes between press and release use the same projection
                     // as rendering, including scene folds and runtime residency.
@@ -1392,6 +1392,9 @@ void HierarchyPanel::VisiblePreRender(InxGUIContext *ctx)
                         setOrderedIds(orderedIds);
                     if (rangeSelectId && std::find(orderedIds.begin(), orderedIds.end(), pid) != orderedIds.end())
                         rangeSelectId(pid);
+                } else if (m_pendingCtrl) {
+                    if (toggleId)
+                        toggleId(pid);
                 } else {
                     if (selectId)
                         selectId(pid);

@@ -157,6 +157,13 @@ void reportContacts<let HasPrescribed : bool>(uint3 id)
         return;
 
     const uint filterFlags = reportFilterFlags(id.y, limits.x);
+    // The host publishes only the lowest feature per manifold for events.
+    // Solids emit features in increasing order. Keep all proximity candidates
+    // (their final force is checked below), triggers and mesh subshapes.
+    if ((filterFlags & ContactReportFilterEventWitness) != 0u && !trigger &&
+        (source.geometry.w & (ContactManifoldSupport | ContactProximity)) == 0u &&
+        (topology[source.geometry.x].z | topology[source.geometry.y].z) == 0u)
+        return;
     if ((filterFlags & ContactReportFilterWitnessOnly) != 0u)
     {
         if (trigger)
@@ -249,6 +256,9 @@ void append_swept_contact_reports(uint3 id : SV_DispatchThreadID)
     if (id.x >= sweptCount)
         return;
     ContactReport rec = sweptReports[sweptBase + 1u + id.x];
+    // Match discrete features before swept hits, and preserve impact order
+    // even when lanes allocate report slots out of order. Bits 16+ are the slice.
+    rec.identity.w |= (id.x + 1u) << 1u;
     const bool trigger = rec.identity.y != 0u;
     if (!observesGeometryPair(id.y, limits.x, rec.endpoints.x, rec.endpoints.y, trigger))
         return;

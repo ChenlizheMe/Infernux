@@ -46,6 +46,9 @@ class TransitionFragment(shader.surface):
     def surface(self, ctx: shader.SurfaceContext) -> shader.SurfaceData:
         return shader.SurfaceData(albedo=shader.vec3(1.0, 0.1, 0.05))
 """
+        # The restored Mesh program must render a new image, even with the
+        # same GUIDs, stage names and material as the retained red program.
+        restored_fragment = mesh_fragment.replace('1.0, 0.1, 0.05', '0.05, 1.0, 0.1')
         paths = (project / 'Assets/transition.vert.py', project / 'Assets/transition.frag.py')
         initial = (mesh_vertex, mesh_fragment) if args.start_mesh else (full_vertex, full_fragment)
         for path, text in zip(paths, initial):
@@ -112,9 +115,11 @@ class TransitionFragment(shader.surface):
                 assert material.vert_shader_name == 'test/domain/vertex'
                 assert material.frag_shader_name == 'test/domain/fragment'
                 red = None if pixels is None else ((pixels[..., 0] > .8) & (pixels[..., 1] < .4) & (pixels[..., 2] < .4))
+                green = None if pixels is None else ((pixels[..., 0] < .4) & (pixels[..., 1] > .8) & (pixels[..., 2] < .4))
                 entries = diagnostics()
                 owned = [entry for entry in entries if entry.get('diagnostic_owner')]
                 proof['phases'].append({'phase': phase, 'red_pixels': None if red is None else int(red.sum()),
+                                        'green_pixels': None if green is None else int(green.sum()),
                                         'diagnostics': entries[:8]})
                 assert not [entry for entry in entries if 'Vulkan Validation Error:' in entry['message']]
                 if phase == 0 or (args.start_mesh and phase == 1):
@@ -129,8 +134,10 @@ class TransitionFragment(shader.surface):
                         assert 'mesh' in owned[0]['message'].lower()
                         assert Path(owned[0]['source_file']).name in {'Transition.mat', 'transition.frag.py'}, proof['phases'][-1]
                     # Keep both source GUIDs, shader IDs and the material selection.
-                    next_sources = (full_vertex, full_fragment) if args.start_mesh and phase == 0 else (mesh_vertex, mesh_fragment)
-                    paths[1].write_text(next_sources[1], encoding='utf-8')
+                    next_fragment = mesh_fragment
+                    if args.start_mesh:
+                        next_fragment = full_fragment if phase == 0 else restored_fragment
+                    paths[1].write_text(next_fragment, encoding='utf-8')
                     imported = AssetManager.reimport_asset(str(paths[1]), database=database)
                     assert imported.guid == guids[1] and imported.database_committed, imported.error
                     if args.start_mesh and phase == 0:
@@ -141,7 +148,8 @@ class TransitionFragment(shader.surface):
                     changed = frames
                     game_frames.mark_changed()
                 else:
-                    assert red.sum() > 100 and not entries, proof['phases'][-1]
+                    expected, old = (green, red) if args.start_mesh else (red, green)
+                    assert expected.sum() > 100 and not old.any() and not entries, proof['phases'][-1]
                     proof['passed'] = True
                     print('PASS rejected shader source becomes Mesh without changing its GUID or shader ID', flush=True)
                     native.exit()

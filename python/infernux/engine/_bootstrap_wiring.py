@@ -901,7 +901,6 @@ class BootstrapWiringMixin:
             ),
             _panel_entry(
                 'scene.instantiate_prefab', 'Instantiate Prefab', 'GameObject',
-                target='hierarchy',
             ),
             _panel_entry(
                 'scene.create_model', 'Create Model', 'GameObject',

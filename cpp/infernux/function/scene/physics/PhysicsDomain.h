@@ -11,6 +11,7 @@
 #include "PhysicsGpuJointMotion.h"
 #include "PhysicsGpuRenderBindings.h"
 #include "PhysicsGpuRenderPoses.h"
+#include "PhysicsInitializationTiming.h"
 #include "PhysicsParticipant.h"
 #include "PhysicsWorld.h"
 #include "inxphygpu/InxPhyGpuSceneModel.h"
@@ -166,6 +167,8 @@ struct PhysicsDomain final
     PhysicsContactPublication::Policy admittedContactPolicy;
     uint64_t stepEpoch = 0, stepIndex = 0;
     uint64_t lastStepSubmitNs = 0, lastStepCompleteNs = 0, lastStepDeviceNs = 0;
+    PhysicsInitializationTiming lastStepInitialization;
+    PhysicsSubmissionTiming lastStepSubmission;
     bool flushingAuthoring = false, synchronousRead = false;
     std::atomic<uint64_t> queryGeneration{1};
     struct CachedMotionState
@@ -248,6 +251,7 @@ struct PhysicsDomain final
         bool mayResize = false;
         uint32_t remainingTicks = 0;
         bool capacityRetry = false;
+        bool initializesLayout = false;
         bool conservativeCcd = false;
         uint32_t initialImpactScale = 1;
         uint32_t collisionSteps = 1;

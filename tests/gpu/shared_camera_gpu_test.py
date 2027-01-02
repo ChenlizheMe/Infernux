@@ -119,7 +119,8 @@ def main():
             router.monitor_id=monitor.component_id;router.monitor.targets=targets
             frontend.set_render_pipeline(router);native.set_game_camera_enabled(True)
             phases=('initial','camera_a_moved','object_b_moved','order_reversed','target_a_resized','restored',
-                    'camera_a_covered','camera_a_reopened','camera_a_facing_empty_space','camera_a_returned')
+                    'camera_a_covered','camera_a_reopened','camera_a_facing_empty_space','camera_a_returned',
+                    'offset_republished','offset_restored')
             frame=0;changed=0;phase=0;ticket=None;initial=None;previous=None
             game_frames = GameFrames(native, producers=cameras, meshes=objects)
             def after_draw():
@@ -165,6 +166,9 @@ def main():
                                 np.testing.assert_array_equal(pixels[:,:80],previous[:,:80]);assert record['right_centroid']<proof['phases'][0]['right_centroid']-3
                             elif phase==3:np.testing.assert_array_equal(pixels,previous)
                             elif phase==4:np.testing.assert_array_equal(pixels[:,80:],previous[:,80:])
+                            elif phases[phase] == 'offset_republished':
+                                np.testing.assert_array_equal(pixels[:, 80:], initial[:, 80:])
+                                assert record['left_centroid'] > proof['phases'][0]['left_centroid'] + 3
                             else:np.testing.assert_array_equal(pixels,initial)
                         proof['phases'].append(record);previous=pixels
                         if phase==len(phases)-1:complete=True;proof['passed']=True;native.exit();return
@@ -180,6 +184,11 @@ def main():
                             cameras[0].culling_mask = 0
                         elif phases[phase] == 'camera_a_facing_empty_space':
                             owners[0].transform.position = Vector3(100,0,-5)
+                        elif phases[phase] in ('offset_republished', 'offset_restored'):
+                            # Change the frozen material value while both cameras
+                            # keep their graph instances and input declarations.
+                            x = .9 if phases[phase] == 'offset_republished' else .1
+                            offsets.set_data(np.array([[x, 0., 0., 0.]], dtype=np.float32))
                         changed=frame;ticket=None
                         game_frames.mark_changed()
                     if frame-changed>180:raise AssertionError('Shared camera audit timed out')

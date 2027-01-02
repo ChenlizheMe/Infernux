@@ -588,6 +588,19 @@ class SceneViewGizmoMixin:
             raise
         return True
 
+    def _apply_gizmo_drag(self, ctx, x, y, width, height):
+        self._gizmo_snap_active = self._is_ctrl_down(ctx)
+        mode = self._gizmo_tool_mode
+        if mode == TOOL_TRANSLATE:
+            self._drag_translate(self._engine, x, y, width, height)
+        elif mode == TOOL_ROTATE:
+            self._drag_rotate(self._engine, x, y, width, height)
+        elif mode == TOOL_SCALE:
+            self._drag_scale(self._engine, x, y, width, height)
+        elif mode == TOOL_RECT:
+            self._drag_rect(self._engine, x, y, width, height)
+        self._update_gizmo_drag_transaction()
+
     def _update_gizmo_interaction(self, ctx, local_mx, local_my, scene_w, scene_h,
                                    left_down, left_clicked, is_hovered):
         """Python-side hover highlight + axis-constrained drag for all tool modes.
@@ -613,19 +626,7 @@ class SceneViewGizmoMixin:
                 self._finish_gizmo_drag(mode, commit=True)
                 return False
 
-            self._gizmo_snap_active = self._is_ctrl_down(ctx)
-
-            if mode == TOOL_TRANSLATE:
-                self._drag_translate(engine, local_mx, local_my, scene_w, scene_h)
-            elif mode == TOOL_ROTATE:
-                self._drag_rotate(engine, local_mx, local_my, scene_w, scene_h)
-            elif mode == TOOL_SCALE:
-                self._drag_scale(engine, local_mx, local_my, scene_w, scene_h)
-            elif mode == TOOL_RECT:
-                self._drag_rect(engine, local_mx, local_my, scene_w, scene_h)
-
-            self._update_gizmo_drag_transaction()
-
+            self._apply_gizmo_drag(ctx, local_mx, local_my, scene_w, scene_h)
             return True  # consumed
 
         # -----------------------------------------------------------
@@ -643,15 +644,12 @@ class SceneViewGizmoMixin:
         if handle == 0:
             return False  # not hovering any gizmo handle
 
-        # -----------------------------------------------------------
-        # DRAG START
-        # -----------------------------------------------------------
         if left_clicked:
-            self._start_gizmo_drag(engine, handle, ctx, local_mx, local_my,
-                                   scene_w, scene_h, mode)
-            return True  # the pressed editor handle owns this pointer edge
+            # A pivot can cover a member even on the first click after a tree
+            # selection. Only start a transform transaction once the mouse moves.
+            self._begin_scene_selection((local_mx, local_my), self._scene_pick_mode(ctx), handle)
 
-        return True  # hovering a gizmo handle — consume to suppress picking
+        return True
 
     def _gizmo_basis_axes(self, obj=None):
         if self._coord_space == 1 and obj is not None:

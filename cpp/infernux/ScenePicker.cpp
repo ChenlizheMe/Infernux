@@ -18,9 +18,14 @@
 #include <function/renderer/SceneRenderGraph.h>
 #include <function/scene/MeshRenderer.h>
 #include <function/scene/SceneRenderBridge.h>
+#include <function/scene/SkinnedMeshRenderer.h>
 #include <function/scene/physics/PhysicsWorld.h>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
+#ifndef GLM_ENABLE_EXPERIMENTAL
+#define GLM_ENABLE_EXPERIMENTAL
+#endif
+#include <glm/gtx/intersect.hpp>
 #include <limits>
 #include <tuple>
 #include <unordered_set>
@@ -108,8 +113,62 @@ static bool IntersectRayAabb(const glm::vec3 &rayOrigin, const glm::vec3 &rayDir
     return outDistance >= 0.0f;
 }
 
+// A single GPU pixel identifies the visible surface. Cycling through the
+// surfaces behind it also needs their actual depth, not the fronts of AABBs.
+static bool RefineMeshHit(const MeshRenderer &renderer, const glm::vec3 &origin, const glm::vec3 &direction,
+                          float &distance)
+{
+    // Deformed or device-only geometry has no matching CPU triangle stream.
+    if (renderer.HasVertexBuffer() || dynamic_cast<const SkinnedMeshRenderer *>(&renderer))
+        return true;
+    const bool inlineMesh = renderer.HasInlineMesh();
+    const auto geometry = inlineMesh ? nullptr : renderer.GetAssetGeometry();
+    if (!inlineMesh && !geometry)
+        return true;
+    const auto &vertices = inlineMesh ? renderer.GetInlineVertices() : geometry->vertices;
+    const auto &indices = inlineMesh ? renderer.GetInlineIndices() : geometry->indices;
+    if (vertices.empty() || indices.empty())
+        return true;
+
+    const auto world = renderer.ResolveRenderWorldMatrix(renderer.GetGameObject()->GetTransform()->GetWorldMatrix());
+    const auto model = renderer.ResolveSubmeshWorldMatrix(world);
+    if (glm::determinant(glm::mat3(model)) == 0.0f)
+        return true;
+    const auto inverse = glm::inverse(model);
+    const glm::vec3 localOrigin(inverse * glm::vec4(origin, 1.0f));
+    // Leave the direction unnormalized so all distances stay in world units.
+    const glm::vec3 localDirection(inverse * glm::vec4(direction, 0.0f));
+    float closest = std::numeric_limits<float>::infinity();
+    auto intersect = [&](size_t start, size_t count) {
+        const size_t end = std::min(start + count, indices.size());
+        for (size_t i = start; i + 2 < end; i += 3) {
+            const auto a = indices[i], b = indices[i + 1], c = indices[i + 2];
+            if (a >= vertices.size() || b >= vertices.size() || c >= vertices.size())
+                continue;
+            glm::vec2 barycentric;
+            float t;
+            if (glm::intersectRayTriangle(localOrigin, localDirection, vertices[a].pos, vertices[b].pos,
+                                          vertices[c].pos, barycentric, t) &&
+                t >= 0.0f && t < closest)
+                closest = t;
+        }
+    };
+    if (geometry && (renderer.GetSubmeshIndex() >= 0 || renderer.GetNodeGroup() >= 0)) {
+        for (size_t i = 0; i < geometry->subMeshes.size(); ++i) {
+            const auto &part = geometry->subMeshes[i];
+            if (renderer.GetSubmeshIndex() >= 0 ? static_cast<int>(i) == renderer.GetSubmeshIndex()
+                                                : static_cast<int>(part.nodeGroup) == renderer.GetNodeGroup())
+                intersect(part.indexStart, part.indexCount);
+        }
+    } else {
+        intersect(0, indices.size());
+    }
+    distance = closest;
+    return std::isfinite(closest);
+}
+
 static void CollectMeshRendererHits(const glm::vec3 &rayOrigin, const glm::vec3 &rayDirection,
-                                    std::vector<std::pair<float, uint64_t>> &hits)
+                                    std::vector<std::pair<float, uint64_t>> &hits, bool refine = false)
 {
     const auto &renderers = SceneManager::Instance().GetActiveMeshRenderers();
     for (MeshRenderer *renderer : renderers) {
@@ -125,7 +184,8 @@ static void CollectMeshRendererHits(const glm::vec3 &rayOrigin, const glm::vec3 
         renderer->GetWorldBounds(boundsMin, boundsMax);
 
         float hitDistance = 0.0f;
-        if (IntersectRayAabb(rayOrigin, rayDirection, boundsMin, boundsMax, hitDistance)) {
+        if (IntersectRayAabb(rayOrigin, rayDirection, boundsMin, boundsMax, hitDistance) &&
+            (!refine || RefineMeshHit(*renderer, rayOrigin, rayDirection, hitDistance))) {
             hits.emplace_back(hitDistance, object->GetID());
         }
     }
@@ -533,19 +593,9 @@ std::vector<uint64_t> Infernux::PickSceneObjectIds(float screenX, float screenY,
     std::vector<std::pair<float, uint64_t>> hits;
     hits.reserve(64);
 
-    // Physics candidates
-    if (PhysicsWorld::Instance().IsInitialized()) {
-        PhysicsWorld::Instance().EnsureSceneBodiesRegistered(scene);
-        std::vector<RaycastHit> physicsHits = PhysicsWorld::Instance().RaycastAll(rayOrigin, rayDirection, 10000.0f);
-        for (const RaycastHit &hit : physicsHits) {
-            if (hit.gameObject) {
-                hits.emplace_back(hit.distance, hit.gameObject->GetID());
-            }
-        }
-    }
-
-    // Visible renderer candidates for Scene View selection.
-    CollectMeshRendererHits(rayOrigin, rayDirection, hits);
+    // This is the visual click stack. Invisible physics volumes are not
+    // surfaces and must not intercept a click on a visible object.
+    CollectMeshRendererHits(rayOrigin, rayDirection, hits, true);
 
     // Icon candidates
     CollectIconHits(m_renderer.get(), {screenX, screenY}, {viewportWidth, viewportHeight}, rayOrigin, rayDirection,
@@ -571,6 +621,59 @@ std::vector<uint64_t> Infernux::PickSceneObjectIds(float screenX, float screenY,
     }
 
     return orderedIds;
+}
+
+std::vector<uint64_t> Infernux::PickSceneObjectsInRect(float x0, float y0, float x1, float y1, float viewportWidth,
+                                                       float viewportHeight, const std::vector<uint64_t> &worldUiIds)
+{
+    auto *world = SceneRenderBridge::Instance().GetEditorViewedWorld();
+    if (!world || !m_renderer || viewportWidth <= 0.0f || viewportHeight <= 0.0f)
+        return {};
+    const WorldExecutionScope editorView(world);
+    auto *camera = SceneRenderBridge::Instance().GetEditorCamera();
+    if (!camera)
+        return {};
+
+    // Project against the displayed image, which may be stretched while the render target resizes.
+    auto *graph = m_renderer->GetSceneRenderGraph();
+    const glm::mat4 vp = graph && graph->HasCachedCameraVP()
+                             ? graph->GetEditorOverlayProjection() * graph->GetCachedView()
+                             : camera->GetProjectionMatrix() * camera->GetViewMatrix();
+    const glm::vec2 scale = 2.0f / glm::vec2(viewportWidth, viewportHeight);
+    const glm::vec2 a = glm::vec2(x0, y0) * scale - 1.0f;
+    const glm::vec2 b = glm::vec2(x1, y1) * scale - 1.0f;
+    const glm::vec2 lower = glm::max(glm::min(a, b), glm::vec2(-1.0f));
+    const glm::vec2 upper = glm::min(glm::max(a, b), glm::vec2(1.0f));
+    std::vector<uint64_t> ids;
+    auto collect = [&](uint64_t id, const glm::vec3 &point) {
+        const glm::vec4 clip = vp * glm::vec4(point, 1.0f);
+        if (id && clip.w > 0.0f && clip.z >= 0.0f && clip.z <= clip.w && clip.x >= lower.x * clip.w &&
+            clip.x <= upper.x * clip.w && clip.y >= lower.y * clip.w && clip.y <= upper.y * clip.w)
+            ids.push_back(id);
+    };
+
+    // Mere overlap would select a floor or wall underneath nearly every marquee.
+    auto &manager = SceneManager::Instance();
+    for (auto *renderer : manager.GetActiveMeshRenderers()) {
+        auto *object = renderer->GetGameObject();
+        if (!renderer->IsEnabled() || !object || !object->IsActiveInHierarchy())
+            continue;
+        glm::vec3 minimum, maximum;
+        renderer->GetWorldBounds(minimum, maximum);
+        collect(object->GetID(), (minimum + maximum) * 0.5f);
+    }
+    if (auto *buffer = m_renderer->GetGizmosDrawCallBuffer(); buffer && buffer->HasIconData()) {
+        for (const auto &icon : buffer->GetIconEntries())
+            collect(icon.objectId, icon.position);
+    }
+    for (uint64_t id : worldUiIds) {
+        if (auto *object = manager.FindRuntimeObjectByID(id); object && object->IsActiveInHierarchy())
+            collect(id, object->GetTransform()->GetPosition());
+    }
+    // Component registration order can change after undo. Keep the primary selection stable.
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
 }
 
 std::vector<uint64_t> Infernux::PickSceneIconObjectIds(float screenX, float screenY, float viewportWidth,

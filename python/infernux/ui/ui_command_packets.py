@@ -49,9 +49,14 @@ def _element_layout_key(element, args):
     if not getattr(element, "enabled", True):
         return False
     element._resolved_rect_geometry(logical_width, logical_height)
+    clip = element.get_effective_clip_rect(logical_width, logical_height)
+    return _resolved_layout_key(element, clip, canvas, logical_width, logical_height, scale_x, scale_y, text_scale)
+
+
+def _resolved_layout_key(element, clip, canvas, logical_width, logical_height, scale_x, scale_y, text_scale):
     return (
         element.__dict__.get("_screen_rect_geometry_key"),
-        element.get_effective_clip_rect(logical_width, logical_height),
+        clip,
         bool(getattr(canvas, "pixel_perfect", False)),
         logical_width,
         logical_height,
@@ -217,9 +222,14 @@ class _CommandGroup:
                 self.fast_rect_revs[index] = None
             else:
                 elem = self.elements[index]
-                draw(elem, renderer, *args, retained_packet=True)
+                revision = _get_layout_revision() if track_layout_key else None
+                layout_key = draw(elem, renderer, *args, retained_packet=True)
                 if track_layout_key:
-                    self.layout_keys[index] = _element_layout_key(elem, args)
+                    # Reuse the exact geometry and clip resolved for this draw.
+                    # A retained callback may itself edit this element or reflow its ancestors.
+                    if layout_key is None or index in self.dirty or revision != _get_layout_revision():
+                        layout_key = _element_layout_key(elem, args)
+                    self.layout_keys[index] = layout_key
                     chain = self.fast_rect_chains[index]
                     if chain is None:
                         chain = _build_fast_rect_chain(elem)
@@ -302,6 +312,7 @@ class _ScopedCommandDependencies:
         self._members = None
         self._imported_parts = ()
         self._world = _UICommandDependencies(invalidate, retain_geometry=retain_geometry)
+        self.world_structure = None
         self.key = None
         self.generation = 0
         self.scopes = None

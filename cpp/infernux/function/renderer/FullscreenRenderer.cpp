@@ -77,13 +77,9 @@ void ReadParameterComponents(const nlohmann::json &value, std::vector<double> &c
         components.push_back(value.is_boolean() ? (value.get<bool>() ? 1.0 : 0.0) : value.get<double>());
 }
 
-void PrepareInputs(FullscreenPipelineEntry &entry, const std::string &schemaText)
+void PrepareInputs(FullscreenPipelineEntry &entry, const FullscreenProgramSchema &schema)
 {
-    const auto schema = nlohmann::json::parse(schemaText);
-    if (schema.at("domain") != "fullscreen")
-        throw std::invalid_argument("Fullscreen pass requires a shader.fullscreen author program");
-    for (const auto &input : schema.at("inputs"))
-        entry.inputNames.push_back(input.at("name").get<std::string>());
+    entry.inputNames = schema.inputNames;
     const auto &resources = entry.program->GetResources();
     for (uint32_t index = 0; index < resources.size(); ++index) {
         const auto &resource = resources[index];
@@ -122,6 +118,41 @@ void PrepareInputs(FullscreenPipelineEntry &entry, const std::string &schemaText
     }
 }
 } // namespace
+
+void FullscreenProgram::SetSchema(const std::string &text)
+{
+    const auto schema = nlohmann::json::parse(text);
+    if (schema.at("domain") != "fullscreen")
+        throw std::invalid_argument("Fullscreen pass requires a shader.fullscreen author program");
+    auto result = std::make_shared<FullscreenProgramSchema>();
+    for (const auto &input : schema.at("inputs")) {
+        result->inputNames.push_back(input.at("name").get<std::string>());
+        auto &field = result->inputs.emplace_back();
+        field.kind = input.at("kind").get<std::string>();
+        if (field.kind == "Buffer")
+            field.element = input.at("element").get<std::string>();
+    }
+    using Kind = ShaderParameterKind;
+    static const std::unordered_map<std::string, Kind> kinds = {
+        {"float", Kind::Float},  {"int", Kind::Int},      {"uint", Kind::UInt},    {"bool", Kind::Bool},
+        {"vec2", Kind::Vector2}, {"vec3", Kind::Vector3}, {"vec4", Kind::Vector4}, {"color", Kind::Vector4},
+        {"mat3", Kind::Matrix3}, {"mat4", Kind::Matrix4},
+    };
+    for (const auto &parameter : schema.at("parameters")) {
+        auto &field = result->parameters.emplace_back();
+        field.name = parameter.at("name").get<std::string>();
+        field.kind = kinds.at(parameter.at("kind").get<std::string>());
+        ReadParameterComponents(parameter.at("default"), field.components);
+    }
+    m_schema = std::move(result);
+}
+
+const FullscreenProgramSchema &FullscreenProgram::Schema() const
+{
+    if (!m_schema)
+        throw std::invalid_argument("Fullscreen program has no author schema");
+    return *m_schema;
+}
 
 void ValidateFullscreenColorOutputs(const FullscreenProgram &program, const rhi::PixelFormat *formats, uint32_t count)
 {
@@ -280,7 +311,7 @@ struct FullscreenPipelineCache::Impl
         // subset so unused storage bindings do not consume the device's limit.
         entry.program = std::make_shared<DeviceShaderProgram>(*device, SelectGraphicsShaderEntries(*key.program->code));
         entry.program->Apply(desc);
-        PrepareInputs(entry, key.program->schema);
+        PrepareInputs(entry, key.program->Schema());
         if (prepare) {
             pipeline->m_preparation = device->PrepareGraphicsPipeline(desc);
             if (!pipeline->m_preparation.publish)
@@ -657,9 +688,7 @@ FullscreenParameters
 FullscreenRenderer::PrepareParameters(const FullscreenProgram &program,
                                       const std::vector<std::pair<std::string, ShaderParameterValue>> &parameters)
 {
-    const auto schema = nlohmann::json::parse(program.schema);
-    if (schema.at("domain") != "fullscreen")
-        throw std::invalid_argument("Fullscreen pass requires a shader.fullscreen author program");
+    const auto &schema = program.Schema();
     FullscreenParameters result;
     const auto &resources = program.code->resources;
     const auto uniform = std::find_if(resources.begin(), resources.end(),
@@ -678,29 +707,27 @@ FullscreenRenderer::PrepareParameters(const FullscreenProgram &program,
             throw std::invalid_argument("Fullscreen parameter is not declared: " + name);
         return *field;
     };
-    const auto &declarations = schema.at("parameters");
-    const auto &inputs = schema.at("inputs");
+    const auto &declarations = schema.parameters;
+    const auto &inputs = schema.inputs;
     for (uint32_t index = 0; index < inputs.size(); ++index) {
         const auto &input = inputs[index];
-        if (input.at("kind") == "History2D")
+        const auto &name = schema.inputNames[index];
+        if (input.kind == "History2D")
             result.histories.push_back(
-                {index, static_cast<uint32_t>(
-                            fieldByName("_inx_history_valid_" + input.at("name").get<std::string>()).offset)});
-        if (input.at("kind") == "Buffer") {
-            const auto name = input.at("name").get<std::string>();
+                {index, static_cast<uint32_t>(fieldByName("_inx_history_valid_" + name).offset)});
+        if (input.kind == "Buffer") {
             result.buffers.push_back({
                 index,
                 static_cast<uint32_t>(fieldByName("_inx_buffer_offset_" + name).offset),
                 static_cast<uint32_t>(fieldByName("_inx_buffer_count_" + name).offset),
-                ShaderBufferElementLayout(input.at("element").get<std::string>()),
+                ShaderBufferElementLayout(input.element),
             });
         }
     }
     for (const auto &parameter : declarations) {
-        const auto &field = fieldByName(parameter.at("name").get<std::string>());
+        const auto &field = fieldByName(parameter.name);
         const ShaderValueCopy copy(field);
-        std::vector<double> components;
-        ReadParameterComponents(parameter.at("default"), components);
+        const auto &components = parameter.components;
         if (components.size() * sizeof(uint32_t) != copy.GetSourceBytes())
             throw std::logic_error("Shader parameter schema does not match its compiled layout: " + field.name);
         std::vector<char> source(copy.GetSourceBytes());
@@ -708,19 +735,15 @@ FullscreenRenderer::PrepareParameters(const FullscreenProgram &program,
             StoreParameter(source.data() + index * sizeof(uint32_t), field.scalar, components[index]);
         copy.Write(result.defaults.data(), source.data());
     }
-    using Kind = ShaderParameterKind;
-    static const std::unordered_map<std::string, Kind> kinds = {
-        {"float", Kind::Float},  {"int", Kind::Int},      {"uint", Kind::UInt},    {"bool", Kind::Bool},
-        {"vec2", Kind::Vector2}, {"vec3", Kind::Vector3}, {"vec4", Kind::Vector4}, {"color", Kind::Vector4},
-        {"mat3", Kind::Matrix3}, {"mat4", Kind::Matrix4},
-    };
+    result.values.reserve(parameters.size());
+    result.copies.reserve(parameters.size());
     for (const auto &parameter : parameters) {
         const auto &name = parameter.first;
-        const auto declaration = std::find_if(declarations.begin(), declarations.end(),
-                                              [&](const auto &item) { return item.at("name") == name; });
+        const auto declaration =
+            std::find_if(declarations.begin(), declarations.end(), [&](const auto &item) { return item.name == name; });
         if (declaration == declarations.end())
             throw std::invalid_argument("Fullscreen parameter is not declared: " + name);
-        result.values.push_back(parameter.second.ConvertTo(kinds.at(declaration->at("kind").get<std::string>())));
+        result.values.push_back(parameter.second.ConvertTo(declaration->kind));
         result.copies.emplace_back(fieldByName(name));
         result.copies.back().Write(result.defaults.data(), result.values.back().Data());
     }

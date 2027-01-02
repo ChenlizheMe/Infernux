@@ -26,11 +26,13 @@
 namespace infernux::physics::inxphygpu
 {
 inline constexpr uint32_t ContactReportUnknownSeparation = 1;
+static_assert(INX_CCD_MAX_ROUNDS < (1u << 15u)); // identity.w bits 1..15 hold the one-based sweep order.
 inline constexpr uint32_t InlineContactReportCapacity = 4096;
 inline constexpr uint32_t SceneCcdImpactCapacityExceeded = 32;
 inline constexpr uint32_t SceneCcdUnresolvedSweep = 64;
 inline constexpr uint32_t ContactReportFilterWitnessOnly = 1u;
 inline constexpr uint32_t ContactReportFilterSkipStationary = 2u;
+inline constexpr uint32_t ContactReportFilterEventWitness = 4u;
 }
 #else
 static const uint ContactReportUnknownSeparation = 1;
@@ -39,6 +41,7 @@ static const uint SceneCcdImpactCapacityExceeded = 32;
 static const uint SceneCcdUnresolvedSweep = 64;
 static const uint ContactReportFilterWitnessOnly = 1u;
 static const uint ContactReportFilterSkipStationary = 2u;
+static const uint ContactReportFilterEventWitness = 4u;
 
 struct ContactReport
 {

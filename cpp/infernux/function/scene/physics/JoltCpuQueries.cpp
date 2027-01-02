@@ -448,8 +448,14 @@ void SetHitGeometry(RaycastHit &hit, const JPH::ShapeCastResult &result, const J
 {
     const auto point = ray.mOrigin + JPH::RVec3(result.mContactPointOn2);
     hit.point = Vector(point);
-    hit.normal = result.mPenetrationAxis.LengthSq() > 0.0f
-                     ? Vector(-result.mPenetrationAxis.Normalized())
+    // At initial contact Jolt can substitute the cast displacement when EPA has no depth axis.
+    // The remaining GJK points can be far apart along the surface, so their distance
+    // (mPenetrationDepth) cannot qualify that fallback. Compare the unnormalized vectors.
+    const auto axis = result.mPenetrationAxis;
+    const bool directionAsAxis =
+        result.mFraction == 0.0f && axis.IsClose(ray.mDirection, 1.0e-10f * ray.mDirection.LengthSq());
+    hit.normal = !directionAsAxis && axis.LengthSq() > 0.0f
+                     ? Vector(-axis.Normalized())
                      : Vector(target.GetWorldSpaceSurfaceNormal(result.mSubShapeID2, point));
 }
 

@@ -52,11 +52,7 @@ void SceneRenderGraph::ValidateFullscreenHistories(const FullscreenProgram &prog
 {
     if (parameters.histories.empty())
         return;
-    const auto schema = nlohmann::json::parse(program.schema);
-    std::vector<std::string> inputNames;
-    for (const auto &input : schema.at("inputs"))
-        inputNames.push_back(input.at("name").get<std::string>());
-    ResolveGraphFullscreenSources(graph, pass, command, inputNames, parameters);
+    ResolveGraphFullscreenSources(graph, pass, command, program.Schema().inputNames, parameters);
 }
 
 // ---------------------------------------------------------------------------
@@ -769,8 +765,9 @@ bool SceneRenderGraph::BackendState::LoweringSession::ImportFrameAndComputeBuffe
         auto source = BuildWorldUIDepthReplay(owner.m_pythonGraphDesc,
                                               owner.m_cameraClearFlags == CameraClearFlags::DontClear, candidate.name);
         if (!source) {
-            INXLOG_ERROR("Selective World UI occlusion requires one cleared Forward scene-depth writer; pass '",
-                         candidate.name, "' or camera depth-preservation policy cannot be replayed exactly");
+            INXLOG_ERROR("Selective World UI occlusion cannot replay the scene depth before pass '", candidate.name,
+                         "'");
+            owner.RejectWorldUIDepth(candidate);
             return false;
         }
         worldUIOpaqueSources.emplace(candidate.name, std::move(*source));
@@ -1585,6 +1582,7 @@ bool SceneRenderGraph::BackendState::LoweringSession::LowerSelectiveWorldUIPasse
     if (!rt.primaryColorTarget.IsValid() || !sharedDepth.IsValid() || rt.colorTargets.size() != 1 ||
         rt.colorTargets.begin()->first != 0) {
         INXLOG_ERROR("Selective World UI requires one existing color target and scene depth");
+        owner.RejectWorldUIDepth(passDesc);
         return false;
     }
     SceneRenderGraph *graph = &owner;
@@ -1593,7 +1591,9 @@ bool SceneRenderGraph::BackendState::LoweringSession::LowerSelectiveWorldUIPasse
     const uint32_t h = height;
     const auto worldUIDepthRuns = owner.m_screenUIRenderer->GetWorldDepthRuns(
         owner.m_drawView, cameraWorldUIMask & command.worldUILayerMask, owner.m_worldUISnapshot);
-    const auto opaqueCommand = worldUIOpaqueSource.draw;
+    auto opaqueCommand = worldUIOpaqueSource.draw;
+    opaqueCommand.materialFilter = worldUIOpaqueSource.CombinedFilter();
+    const bool splitDeferred = !worldUIOpaqueSource.fallbackPassName.empty();
     auto replayPipeline = owner.m_pythonMaterialPasses.at(worldUIOpaqueSource.passName);
     const auto uiMaterialPass = owner.m_pythonMaterialPasses.at(passDesc.name);
     const uint32_t worldUILayerMask = command.worldUILayerMask;
@@ -1601,16 +1601,23 @@ bool SceneRenderGraph::BackendState::LoweringSession::LowerSelectiveWorldUIPasse
     replayPipeline.colorFormats.clear();
     replayPipeline.depthReadOnly = false;
     std::vector<GraphRes> replayTextureReads;
-    if (const auto inputs = owner.m_drawTextureInputs.find(worldUIOpaqueSource.passName);
-        inputs != owner.m_drawTextureInputs.end()) {
+    const auto collectTextureReads = [&](const std::string &name) {
+        const auto inputs = owner.m_drawTextureInputs.find(name);
+        if (inputs == owner.m_drawTextureInputs.end())
+            return;
         for (const auto &generation : inputs->second) {
             const auto resources = backend.graphBindings->ImportRenderTexture(
                 "__DrawTexture/" + generation->sampledColor->GetSourceId(), generation);
-            replayTextureReads.push_back(generation->multisampleColor ? resources.resolve : resources.color);
+            const auto read = generation->multisampleColor ? resources.resolve : resources.color;
+            if (std::none_of(replayTextureReads.begin(), replayTextureReads.end(),
+                             [&](const auto &other) { return other.id == read.id; }))
+                replayTextureReads.push_back(read);
         }
-    }
+    };
+    collectTextureReads(worldUIOpaqueSource.passName);
+    if (splitDeferred)
+        collectTextureReads(worldUIOpaqueSource.fallbackPassName);
     std::unordered_map<uint64_t, GraphRes> alternateDepths;
-    const auto opaquePassName = worldUIOpaqueSource.passName;
     for (const auto &run : worldUIDepthRuns) {
         const uint64_t excludedId = run.ignoredOccluderId;
         if (!excludedId || alternateDepths.count(excludedId))
@@ -1621,22 +1628,33 @@ bool SceneRenderGraph::BackendState::LoweringSession::LowerSelectiveWorldUIPasse
         GraphRes writtenAlternateDepth;
         const auto replay = backend.graphBindings->AddPass(replayName, [&](auto &builder) {
             builder.ReadRendererList(backend.visibleRendererList);
-            backend.DeclareMaterialBufferReads(builder, opaquePassName);
+            backend.DeclareMaterialBufferReads(builder, worldUIOpaqueSource.passName);
+            if (splitDeferred)
+                backend.DeclareMaterialBufferReads(builder, worldUIOpaqueSource.fallbackPassName);
             for (const auto texture : replayTextureReads)
                 builder.Read(texture, rhi::PipelineStage::VertexShader | rhi::PipelineStage::FragmentShader);
             writtenAlternateDepth = builder.WriteDepth(alternateDepth);
             builder.SetRenderArea(w, h);
             builder.SetClearDepth(0.0f, 0);
-            return [graph, localVkCore, opaqueCommand, replayPipeline, excludedId, w, h](auto &ctx) {
+            return [graph, localVkCore, opaqueCommand, replayPipeline, splitDeferred, excludedId, w, h](auto &ctx) {
                 const auto *list = ctx.GetRendererList(graph->m_backend->visibleRendererList);
                 const auto *draws = list ? &list->DrawCalls() : nullptr;
                 if (!localVkCore->UsesDrawCalls(draws))
                     localVkCore->SetDrawCalls(draws);
-                localVkCore->DrawSceneFiltered(ctx.GetCommandBuffer(), w, h, graph->GetPerViewBindGroup(),
-                                               graph->m_backend->GetViewGlobalsBinding(), graph->m_drawView,
-                                               RenderDrawSet::Scene, opaqueCommand.queueMin, opaqueCommand.queueMax,
-                                               opaqueCommand.sortMode, "", opaqueCommand.passTag, &replayPipeline,
-                                               opaqueCommand.materialFilter, nullptr, excludedId, true);
+                const auto drawDepth = [&](GraphMaterialFilter filter) {
+                    localVkCore->DrawSceneFiltered(ctx.GetCommandBuffer(), w, h, graph->GetPerViewBindGroup(),
+                                                   graph->m_backend->GetViewGlobalsBinding(), graph->m_drawView,
+                                                   RenderDrawSet::Scene, opaqueCommand.queueMin, opaqueCommand.queueMax,
+                                                   opaqueCommand.sortMode, "", opaqueCommand.passTag, &replayPipeline,
+                                                   filter, nullptr, excludedId, true);
+                };
+                // Keep the original depth-test order and clear the attachment just once.
+                if (splitDeferred) {
+                    drawDepth(GraphMaterialFilter::DeferredCompatible);
+                    drawDepth(GraphMaterialFilter::DeferredUnsupported);
+                } else {
+                    drawDepth(opaqueCommand.materialFilter);
+                }
             };
         });
         owner.m_worldUIDepthPipelinePasses.emplace(replay.id,

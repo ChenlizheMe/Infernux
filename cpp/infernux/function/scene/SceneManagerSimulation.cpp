@@ -991,7 +991,7 @@ void SceneManager::ServiceRuntimeFrames(FrameWorkOwner &work, float hostDeltaTim
 }
 
 void SceneManager::ContinueRuntimeFrames(FrameWorkOwner &work, std::chrono::steady_clock::time_point pacingDeadline,
-                                         bool graphicsOpportunityUnused)
+                                         bool graphicsOpportunityUnused, bool gameAwaitingDesktop)
 {
     const auto allowance = std::exchange(m_runtimeContinuationNanoseconds, 0);
     if (!allowance || m_runtimeFrameWork != &work || !work.IsAccepting())
@@ -1046,7 +1046,9 @@ void SceneManager::ContinueRuntimeFrames(FrameWorkOwner &work, std::chrono::stea
             return;
         }
         pacingDeadline = drainSubmittedGpuFixed ? (start + std::chrono::milliseconds(8)) : Clock::time_point::max();
-    } else if (drainSubmittedGpuFixed) {
+    } else if (drainSubmittedGpuFixed && !gameAwaitingDesktop) {
+        // Only extend the host's short poll when the next desktop recording
+        // is not already owed a Game image from the previous simulation step.
         pacingDeadline = (std::max)(pacingDeadline, start + std::chrono::milliseconds(8));
     }
     if (start >= pacingDeadline) {
@@ -1063,8 +1065,11 @@ void SceneManager::ContinueRuntimeFrames(FrameWorkOwner &work, std::chrono::stea
         if (now >= deadline)
             break;
         const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
-        if (!physics.WaitForSubmittedFixedBatch(static_cast<uint64_t>(remaining)))
-            break;
+        {
+            const ScenePhaseTimer timer{&m_lastFrameProfile.gpuFixedWaitMs};
+            if (!physics.WaitForSubmittedFixedBatch(static_cast<uint64_t>(remaining)))
+                break;
+        }
         const auto progress = work.ProgressSerial();
         pending = advance();
         if (work.ProgressSerial() == progress || publicationReady())
@@ -1416,6 +1421,8 @@ bool SceneManager::RunFixedSimulationStep(bool useRuntimeScheduler, const Simula
                 stepTiming->physicsSubmitNs = world.physics->lastStepSubmitNs;
                 stepTiming->physicsCompleteNs = world.physics->lastStepCompleteNs;
                 stepTiming->physicsDeviceNs = world.physics->lastStepDeviceNs;
+                stepTiming->physicsInitialization = world.physics->lastStepInitialization;
+                stepTiming->physicsSubmission = world.physics->lastStepSubmission;
             } else {
                 const uint64_t nowNs = GameFrameClockNanoseconds();
                 stepTiming->physicsSubmitNs = nowNs;
@@ -1967,6 +1974,8 @@ size_t SceneManager::StepWorldsParallel(const std::vector<uint64_t> &worldIds, f
                 stepTiming->physicsSubmitNs = world->physics->lastStepSubmitNs;
                 stepTiming->physicsCompleteNs = world->physics->lastStepCompleteNs;
                 stepTiming->physicsDeviceNs = world->physics->lastStepDeviceNs;
+                stepTiming->physicsInitialization = world->physics->lastStepInitialization;
+                stepTiming->physicsSubmission = world->physics->lastStepSubmission;
             } else {
                 const uint64_t nowNs = GameFrameClockNanoseconds();
                 stepTiming->physicsSubmitNs = nowNs;

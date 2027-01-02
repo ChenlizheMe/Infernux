@@ -18,7 +18,6 @@
 #include <array>
 #include <iterator>
 #include <limits>
-#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_set>
@@ -82,19 +81,15 @@ static std::vector<GraphFullscreenInput> PrepareGraphFullscreenInputs(const Rend
                                                                       const FullscreenProgram &program,
                                                                       const FullscreenParameters &parameters)
 {
-    const auto schema = nlohmann::json::parse(program.schema);
-    const auto &declared = schema.at("inputs");
-    std::vector<std::string> inputNames;
-    inputNames.reserve(declared.size());
-    for (const auto &input : declared)
-        inputNames.push_back(input.at("name").get<std::string>());
+    const auto &schema = program.Schema();
+    const auto &inputNames = schema.inputNames;
     const auto sources = ResolveGraphFullscreenSources(graph, pass, command, inputNames, parameters);
     std::vector<GraphFullscreenInput> result;
     result.reserve(sources.size());
     for (uint32_t index = 0; index < sources.size(); ++index) {
         const auto &name = inputNames[index];
         const auto &source = sources[index];
-        const auto &kind = declared[index].at("kind");
+        const auto &kind = schema.inputs[index].kind;
         const bool storage = kind == "Buffer" || kind == "WorldBuffer";
         const auto &layout = program.code->resources;
         const auto reflected = std::find_if(layout.begin(), layout.end(), [&](const auto &entry) {

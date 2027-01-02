@@ -877,7 +877,40 @@ class TestInstantiate:
             assert restored.speed == pytest.approx(6.25)
             assert restored.wrap_distance == pytest.approx(42.0)
 
-    def test_ui_prefab_drop_with_implicit_canvas_is_one_atomic_action(self, scene, tmp_path, scene_locator):
+    def test_surface_placement_uses_child_bounds_and_preserves_the_authored_pivot(self, scene):
+        from infernux.engine.interaction.scene_objects import PrefabPlacement
+
+        root = scene.create_game_object("Group")
+        root.transform.position = Vector3(1, 2, 3)
+        child = scene.create_primitive(PrimitiveType.Cube, "Offset mesh")
+        child.set_parent(root)
+        child.transform.local_position = Vector3(0, -1, 0)
+        child.transform.local_scale = Vector3(2, 3, 1)
+        PrefabPlacement(Vector3(5, 1, 0), Vector3(0, 1, 0)).apply(root)
+        assert tuple(root.transform.position) == pytest.approx((5, 3.5, 0))
+        assert tuple(child.transform.local_position) == pytest.approx((0, -1, 0))
+
+    def test_scene_view_drop_keeps_canvas_root_transform(self, scene, tmp_path, editor_history):
+        from infernux.engine.interaction import ClipboardService, SceneObjectCommandService, SelectionService
+        from infernux.engine.interaction.scene_objects import PrefabPlacement
+        from infernux.engine.prefab_manager import save_prefab
+        from infernux.ui import UICanvas
+
+        source = scene.create_game_object("Overlay")
+        source.add_py_component(UICanvas())
+        path = str(tmp_path / "overlay.prefab")
+        assert save_prefab(source, path, asset_database=AssetRegistry.instance().get_asset_database())
+        commands = SceneObjectCommandService(SelectionService.instance(), ClipboardService.instance())
+        instance = commands.instantiate_prefab_object(path, placement=PrefabPlacement(Vector3(4, 0, 8)))
+        assert instance.get_parent() is None
+        assert instance.get_py_component(UICanvas) is not None
+        assert tuple(instance.transform.position) == tuple(source.transform.position)
+
+    @pytest.mark.parametrize("viewport_drop", [False, True])
+    def test_ui_prefab_drop_with_implicit_canvas_is_one_atomic_action(
+        self, scene, tmp_path, scene_locator, viewport_drop,
+    ):
+        from infernux.engine.interaction.scene_objects import PrefabPlacement
         from infernux.engine.interaction import (
             ClipboardService,
             EditorContextSnapshot,
@@ -890,6 +923,7 @@ class TestInstantiate:
         from infernux.ui import UICanvas
 
         source = scene.create_game_object("AtomicUIPrefab")
+        source.transform.local_position = Vector3(30.0, 20.0, 0.0)
         prefab_path = tmp_path / "atomic_ui.prefab"
         assert save_prefab(
             source,
@@ -920,7 +954,8 @@ class TestInstantiate:
         )
 
         try:
-            assert commands.instantiate_prefab(str(prefab_path), 0, False)
+            placement = PrefabPlacement(Vector3(1.0, 0.0, 4.0)) if viewport_drop else None
+            assert commands.instantiate_prefab(str(prefab_path), 0, False, placement=placement)
 
             assert len(manager.action_journal.entries) == 1
             assert manager.undo_description == "Instantiate Prefab"
@@ -930,6 +965,7 @@ class TestInstantiate:
             canvas_id = canvas.id
             assert canvas.name == "HUD"
             assert canvas.get_py_component(UICanvas) is not None
+            assert tuple(instance.transform.local_position) == (30.0, 20.0, 0.0)
 
             manager.undo()
             assert scene.find_by_id(instance_id) is None
@@ -942,6 +978,7 @@ class TestInstantiate:
             assert restored_canvas is not None
             assert restored_instance is not None
             assert restored_instance.get_parent() is restored_canvas
+            assert tuple(restored_instance.transform.local_position) == (30.0, 20.0, 0.0)
             assert selection.snapshot.primary == SelectionTarget.scene_object(instance_id)
         finally:
             manager.clear()

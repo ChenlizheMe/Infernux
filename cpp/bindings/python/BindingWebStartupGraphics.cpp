@@ -196,7 +196,7 @@ class CookedFullscreenPrograms : public FullscreenRendererHost
         program->shaderId = name;
         program->assetGuid = std::move(guid);
         program->code = std::shared_ptr<const ShaderTargetCode>(record->compilation, &*target);
-        program->schema = record->schema;
+        program->SetSchema(record->schema);
         entry->second = std::move(program);
         return entry->second;
     }

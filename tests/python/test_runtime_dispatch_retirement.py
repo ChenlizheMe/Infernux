@@ -29,6 +29,46 @@ def _publish_initial(component_type):
     return publication
 
 
+def test_callback_registration_reuses_only_current_dispatch_source_paths(tmp_path, monkeypatch):
+    from types import ModuleType
+    import sys
+    from infernux.engine import project_context
+    from infernux.engine.runtime_dispatch import _PublishedPythonCallback, _callback_source_batch
+
+    root = tmp_path / "game"
+    assets = root / "Assets"
+    assets.mkdir(parents=True)
+    script = assets / "menu.py"
+    script.write_text("class Menu:\n    def choose(self): pass\n", encoding="utf-8")
+    module = ModuleType("menu_callbacks_test")
+    module.__file__ = str(script)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    exec(script.read_text(encoding="utf-8"), vars(module))
+    first, second = module.Menu(), module.Menu()
+    calls = []
+    classify = project_context.is_project_component_script
+
+    def observe(path, **kwargs):
+        calls.append(path)
+        return classify(path, **kwargs)
+
+    monkeypatch.setattr(project_context, "is_project_component_script", observe)
+    bind = _PublishedPythonCallback.bind
+    with project_context.using_project_root(str(root)):
+        with _callback_source_batch():
+            assert bind(first.choose).owner is first
+            assert bind(second.choose).owner is second
+            assert calls == [str(script)]
+            with project_context.using_project_root(str(tmp_path / "other")):
+                assert bind(first.choose) is None
+            assert bind(first.choose).owner is first
+        assert len(calls) == 2
+        with _callback_source_batch():
+            assert bind(second.choose).owner is second
+        assert bind(first.choose).owner is first
+        assert calls == [str(script)] * 4
+
+
 def test_retirement_is_staged_until_commit_and_old_epoch_remains_usable(callback_scope):
     owner = _RetirementProbe()
     owner.calls = []

@@ -254,14 +254,15 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
     const auto counts = b.Slot(b.worlds, BufferUsageFlags::TransferSource);
     const auto contacts = b.TransientScratch("contactRecords", 40 * uint64_t{b.worlds} * capacity.contactsPerWorld,
                                              BufferUsageFlags::TransferSource);
-    const auto arguments = b.Slot(12, BufferUsageFlags::Indirect);
-    const auto spans = b.Slot(uint64_t{b.worlds} + 1);
+    const auto arguments = b.OverwrittenScratch("narrowArgs", 12, BufferUsageFlags::Indirect);
+    const auto spans = b.OverwrittenScratch("pairSpans", uint64_t{b.worlds} + 1);
     const auto status = b.Slot(b.worlds);
-    const auto advancedPairCount = b.Slot(1);
+    const auto advancedPairCount = b.OverwrittenScratch("advancedCount", 1);
     const auto advancedPairs = convexWorkers != 0 ? b.TransientScratch("advancedPairs", batchCapacity) : NoModelIndex;
-    const auto meshFallbackWork = convexWorkers != 0 ? b.Slot(4, BufferUsageFlags::Indirect) : NoModelIndex;
-    const auto rowGrid = b.Slot(4, BufferUsageFlags::Indirect);
-    const auto rowTileCount = b.Slot(1);
+    const auto meshFallbackWork =
+        convexWorkers != 0 ? b.OverwrittenScratch("meshFallback", 4, BufferUsageFlags::Indirect) : NoModelIndex;
+    const auto rowGrid = b.OverwrittenScratch("contactRowGrid", 4, BufferUsageFlags::Indirect);
+    const auto rowTileCount = b.OverwrittenScratch("contactTileCount", 1);
     b.Add("primitive_contacts", b.worlds == 1 ? "prepare_single_world_narrowphase" : "prepare_narrowphase", 1,
           {{0, settings, R},
            {4, spans, W, true},
@@ -308,8 +309,10 @@ ContactSlots AddCollision(StepBuilder &b, const InxPhyGpuModel &model, const Inx
         const auto polygonRecords = 5 * uint64_t{convexWords[1][3]};
         const auto candidateRecords = 2 * uint64_t{convexWords[3][2]};
         const auto workerRecords = 2 * uint64_t{layout[1]} + layout[2] + std::max(polygonRecords, candidateRecords);
-        const auto scratch = b.Slot(4 * convexWorkers * workerRecords);
-        const auto horizon = b.Slot(uint64_t{convexWorkers} * layout[3]);
+        // Narrowphase workers own their temporary polytope and horizon. No
+        // contact history or published output refers to these allocations.
+        const auto scratch = b.TransientScratch("narrowphasePolytope", 4 * convexWorkers * workerRecords);
+        const auto horizon = b.TransientScratch("narrowphaseHorizon", uint64_t{convexWorkers} * layout[3]);
         const auto narrowphase = [&](std::string_view module, std::string_view name) {
             auto dispatch = b.Dispatch(module, name, convexWorkers,
                                        {{0, settings, R},

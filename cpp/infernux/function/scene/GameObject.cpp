@@ -381,10 +381,15 @@ void GameObject::SetActive(bool active)
     bool wasActiveInHierarchy = IsActiveInHierarchy();
     m_active = active;
 
-    // Active state participates in hierarchy-derived render and editor caches.
-    // Invalidate those caches without requiring per-frame active-state scans.
+    // Receiver and camera lists include inactive objects and test the hierarchy
+    // at use. Preserve only current lists, before callbacks can change membership.
     if (m_scene) {
+        const auto previous = m_scene->GetStructureVersion();
         m_scene->BumpStructureVersion();
+        if (m_scene->m_lifecycleObjectCacheVersion == previous)
+            m_scene->m_lifecycleObjectCacheVersion = m_scene->GetStructureVersion();
+        if (m_scene->m_cameraCandidatesVersion == previous)
+            m_scene->m_cameraCandidatesVersion = m_scene->GetStructureVersion();
     }
 
     bool isActiveInHierarchy = IsActiveInHierarchy();

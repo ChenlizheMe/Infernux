@@ -17,6 +17,7 @@
 #include <new>
 #include <optional>
 #include <pybind11/embed.h>
+#include <vector>
 
 namespace py = pybind11;
 
@@ -29,6 +30,39 @@ void TestReplacedPhysicsActorOwner()
     auto &world = infernux::PhysicsWorld::Instance();
     world.Initialize(); // Register shape authoring types; no GPU services or numerical step.
     const auto initialActors = store.GetAliveActorCount();
+    {
+        auto *scene = manager.CreateScene("Actor index churn");
+        std::vector<infernux::GameObject *> objects;
+        std::vector<infernux::PhysicsActorHandle> handles;
+        assert(!store.FindActor(nullptr).IsValid());
+        for (int i = 0; i < 513; ++i) {
+            auto *object = scene->CreateGameObject("Box");
+            objects.push_back(object);
+            assert(!store.FindActor(object).IsValid());
+            object->AddComponent<infernux::BoxCollider>();
+            handles.push_back(store.FindActor(object));
+        }
+        for (size_t phase = 0; phase < 3; ++phase) {
+            for (size_t i = phase; i < objects.size(); i += 3) {
+                assert(objects[i]->RemoveComponent<infernux::BoxCollider>());
+                assert(!store.IsValid(handles[i]));
+                assert(!store.FindActor(objects[i]).IsValid());
+            }
+            for (size_t i = 0; i < objects.size(); ++i) {
+                if (i % 3 == phase) {
+                    assert(!store.FindActor(objects[i]).IsValid());
+                    objects[i]->AddComponent<infernux::BoxCollider>();
+                    assert(!store.IsValid(handles[i]));
+                    handles[i] = store.FindActor(objects[i]);
+                }
+                assert(store.FindActor(objects[i]) == handles[i]);
+                assert(store.IsValid(handles[i]));
+                assert(store.GetActor(handles[i]).owner == objects[i]);
+            }
+        }
+        manager.UnloadScene(scene);
+        assert(store.GetAliveActorCount() == initialActors);
+    }
     for (bool rigidbodyFirst : {true, false}) {
         auto *scene = manager.CreateScene("Object document physics owner");
         auto *object = scene->CreateGameObject("Restored physics object");
@@ -176,6 +210,7 @@ void TestRetainedPhysicsTargets()
     const py::object firstWrapper = py::cast(first, py::return_value_policy::reference);
     const uint64_t id = first->GetComponentID();
     const infernux::PhysicsTargetReference retiredCollider(first);
+    assert(retiredCollider.SameComponentIdentity(infernux::PhysicsTargetReference(first)));
     assert(retiredCollider.GetCollider() == first);
     first->~BoxCollider();
     assert(!firstWrapper.attr("__bool__")().cast<bool>());
@@ -194,6 +229,7 @@ void TestRetainedPhysicsTargets()
     assert(secondWrapper.attr("__bool__")().cast<bool>());
     assert(retiredCollider.GetCollider() == nullptr);
     const infernux::PhysicsTargetReference replacementCollider(second);
+    assert(!retiredCollider.SameComponentIdentity(replacementCollider));
     assert(replacementCollider.GetCollider() == second);
     second->~BoxCollider();
     assert(replacementCollider.GetCollider() == nullptr);

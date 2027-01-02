@@ -851,6 +851,8 @@ void PhysicsDomain::BeginInxPhyGpuFixed(ContactStreamIdentity identity, PhysicsF
     nativeFixedAdmission->collisionSteps = admittedSubsteps;
     nativeFixedAdmission->initialImpactScale = gpuCapacityScale.ccdImpacts;
     lastStepSubmitNs = lastStepCompleteNs = lastStepDeviceNs = 0;
+    lastStepInitialization = {};
+    lastStepSubmission = {};
     physics.m_pendingGpuFixed.push_back(this);
     gpuTargetAuthors.reset();
     AcceptGpuJointEdits();
@@ -906,9 +908,12 @@ void PhysicsWorld::ServiceAdmittedGpuBatches()
 bool PhysicsWorld::WaitForSubmittedFixedBatch(uint64_t timeoutNanoseconds)
 {
     for (const auto &batch : m_runningGpuBatches) {
-        if (batch->begin || (!batch->admissions && !batch->initialize) || !batch->HasExecutionTurn())
+        if ((!batch->initialize && (batch->begin || !batch->admissions)) || !batch->HasExecutionTurn())
             continue;
-        const auto result = batch->runtime->WaitForProgress(timeoutNanoseconds);
+        // A rebuilt scene may already have submitted its initialization while
+        // BeginFixed is queued behind it. Only wait on that actual submission.
+        const auto result = batch->begin ? batch->runtime->WaitForSubmittedReceipt(timeoutNanoseconds)
+                                         : batch->runtime->WaitForProgress(timeoutNanoseconds);
         if (result != FrameWorkWaitResult::Blocked)
             return result == FrameWorkWaitResult::Progress;
     }
@@ -1058,6 +1063,9 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed(bool collectPausedGroup)
                 auto &admission = *domain->nativeFixedAdmission;
                 auto &fixed = fixedMembers[member];
                 admission.batchRow = fixed.row;
+                // A reused runtime may have initialized during scene loading or an earlier Fixed.
+                // Recompute this for each attempt so only the rebuilding members count a retry.
+                admission.initializesLayout = !reuse;
                 admission.fixedTicks = fixedTicks;
                 if (!admission.capacityRetry)
                     admission.remainingTicks = fixedTicks;
@@ -1143,10 +1151,11 @@ bool PhysicsWorld::DispatchInxPhyGpuFixed(bool collectPausedGroup)
                     return output;
                 };
             batch->runtime = runtime;
-            // External stages may split collision detection from dynamics. Only a
-            // plain, newly admitted step has a known block before BeginFixed.
-            if (batch->initialize && participants.empty() && deviceImpulses.empty() && !recordConstraints)
-                runtime->PlanInitialFixed(!commands.empty(), captureContacts && fixedTicks == 1);
+            // Ordinary Fixed consumes the initialized state on the device. Only external
+            // stages and capacity handoffs need the separate initialization boundary.
+            if (batch->initialize && participants.empty() && deviceImpulses.empty() && !recordConstraints &&
+                !runtime->HasCapacityHandoff())
+                batch->initialize = false;
             batch->begin = [runtime = runtime.get(), captureContacts, recordConstraints, fixedTicks,
                             fixedMembers = std::move(fixedMembers), commands = std::move(commands),
                             edits = std::move(edits), deviceImpulses = std::move(deviceImpulses),
@@ -1206,9 +1215,12 @@ bool PhysicsDomain::PublishInxPhyGpuFixed()
     auto retryState = completed->TakeCapacityState(admission.batchRow);
     const auto attemptStart = id.fixedStepIndex - admission.fixedTicks + 1;
     if (const auto &runtime = admission.batch->runtime) {
+        if (admission.initializesLayout)
+            lastStepInitialization.Append(runtime->InitializationTiming());
         if (lastStepSubmitNs == 0)
             lastStepSubmitNs = runtime->LastFixedSubmitNs();
         lastStepCompleteNs = runtime->LastFixedCompleteNs();
+        lastStepSubmission.Append(runtime->SubmissionTiming());
         lastStepDeviceNs += runtime->LastFixedDeviceNs();
     }
 

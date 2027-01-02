@@ -611,6 +611,23 @@ def test_ui_editor_projects_directly_from_typed_selection(monkeypatch):
     assert projected[-1] is None
 
 
+def test_hierarchy_shift_extends_sparse_selection_and_retracts_from_active_end():
+    service = SelectionService()
+    service.set_ordered_scene_objects("hierarchy", range(1, 9))
+    service.select_scene_object(2, owner_id="hierarchy")
+    service.toggle_scene_object(5, owner_id="hierarchy")
+    service.range_select_scene_object(7, owner_id="hierarchy")
+    assert service.scene_object_ids() == (2, 5, 6, 7)
+    service.range_select_scene_object(6, owner_id="hierarchy")
+    assert service.scene_object_ids() == (2, 3, 4, 5, 6)
+    assert service.primary_scene_object_id() == 6
+    service.range_select_scene_object(1, owner_id="hierarchy")
+    service.range_select_scene_object(4, owner_id="hierarchy")
+    assert service.scene_object_ids() == (4, 5, 6)
+    service.toggle_scene_object(5, owner_id="hierarchy")
+    assert service.primary_scene_object_id() == 4
+
+
 def test_scene_selection_range_toggle_cross_view_and_asset_domain_switch():
     service = SelectionService()
     service.set_ordered_scene_objects("hierarchy", [1, 2, 3, 4, 5])

@@ -8,6 +8,7 @@
 #include <function/renderer/RhiRenderGraph.h>
 #include <function/renderer/RhiRenderGraphProgram.h>
 #include <function/renderer/SceneDrawRouting.h>
+#include <function/renderer/SceneMaterialResourceVisits.h>
 #include <function/renderer/SceneRenderGraph.h>
 #include <function/renderer/SceneShadowMeshDemand.h>
 #include <function/renderer/gui/WorldUIDepthReplay.h>
@@ -31,6 +32,38 @@ using namespace infernux;
 namespace
 {
 
+void CheckMaterialResourceVisits()
+{
+    auto first = std::make_shared<InxMaterial>();
+    auto other = std::make_shared<InxMaterial>();
+    DrawCall draw;
+    draw.material = first;
+    draw.identity.domain = RenderDomain::SceneGeometry;
+    SceneMaterialResourceVisits visits;
+    draw.frustumVisible = false;
+    assert(!visits.For(*first).IncludeDirect(draw));
+    draw.frustumVisible = true;
+    auto parameters = std::make_shared<RendererParameterBlock>();
+    parameters->buffers.emplace("deformation", nullptr);
+    draw.parameterBlock = parameters;
+    assert(visits.For(*first).IncludeDirect(draw));
+    draw.parameterBlock.reset();
+    assert(visits.For(*first).IncludeDirect(draw));
+    draw.material = other;
+    assert(visits.For(*other).IncludeDirect(draw));
+    draw.material = first;
+    assert(!visits.For(*first).IncludeDirect(draw));
+    draw.parameterBlock = parameters;
+    assert(visits.For(*first).IncludeDirect(draw));
+    draw.parameterBlock.reset();
+    draw.identity.domain = RenderDomain::Skybox;
+    assert(visits.For(*first).IncludeDirect(draw));
+    assert(!visits.For(*first).IncludeDirect(draw));
+    // Subsequent frames must choose from the current visible instances.
+    SceneMaterialResourceVisits nextFrame;
+    assert(nextFrame.For(*first).IncludeDirect(draw));
+}
+
 void CheckMaterialPassResourceReads()
 {
     for (const auto target : {ShaderCodeTarget::SpirV, ShaderCodeTarget::Wgsl}) {
@@ -42,11 +75,11 @@ void CheckMaterialPassResourceReads()
         auto &forward = module->entries[2];
         vertex.stage = rhi::ShaderStage::Vertex;
         shadow.stage = forward.stage = rhi::ShaderStage::Fragment;
-        vertex.bindings = {{0, 9}}; // A real vertex deformation buffer.
-        shadow.bindings = {{0, 1}}; // Alpha coverage samples only the cutout texture.
+        vertex.bindings = {{0, 9}};          // A real vertex deformation buffer.
+        shadow.bindings = {{0, 1}};          // Alpha coverage samples only the cutout texture.
         forward.bindings = {{0, 3}, {0, 7}}; // Reflection texture and color-only buffer.
-        const std::array<std::pair<const char *, uint32_t>, 4> resources{{
-            {"coverage", 1}, {"reflection", 3}, {"color_data", 7}, {"deformation", 9}}};
+        const std::array<std::pair<const char *, uint32_t>, 4> resources{
+            {{"coverage", 1}, {"reflection", 3}, {"color_data", 7}, {"deformation", 9}}};
         for (const auto &[name, binding] : resources) {
             ShaderResourceLayout resource;
             resource.name = name;
@@ -96,7 +129,8 @@ void CheckComputeWorkDeclarations()
         DeclareGraphWorkNode(program, pass, work, 0, resolve);
         return pass;
     };
-    const auto partial = declare("Partial", {{{uniform, true}, {indirect, true}, {output, false}, {outputAlias, true}}});
+    const auto partial =
+        declare("Partial", {{{uniform, true}, {indirect, true}, {output, false}, {outputAlias, true}}});
     const auto &declared = program.Declarations()[partial];
     assert(declared.writes.size() == 1 && declared.writes.front().resource.version == 2);
     assert(declared.reads.size() == 2);
@@ -110,8 +144,8 @@ void CheckComputeWorkDeclarations()
 
     const auto clear = declare("Overwrite", {{{output, false}}});
     assert((program.Declarations()[clear].writes.front().usage & Usage::Discard) != Usage::None);
-    assert((program.CompileDeclaredStructure(versions.Latest(image.id)).schedule.order ==
-            std::vector<uint32_t>{clear}));
+    assert(
+        (program.CompileDeclaredStructure(versions.Latest(image.id)).schedule.order == std::vector<uint32_t>{clear}));
 
     GraphPassDesc authored;
     authored.name = "UserWork";
@@ -121,18 +155,19 @@ void CheckComputeWorkDeclarations()
     authored.commands.emplace_back().type = GraphCommandType::ComputeWork;
     RenderGraphWorkStorage storage;
     storage.passUses.emplace(authored.name, std::make_shared<const std::vector<GraphWorkDispatchUse>>(
-                                               std::vector<GraphWorkDispatchUse>{{uniform}, {uniform, indirect}}));
+                                                std::vector<GraphWorkDispatchUse>{{uniform}, {uniform, indirect}}));
     std::vector<uint32_t> dispatchNodes;
-    DeclareAuthoredGraphWork(program, {}, authored, {}, 8, {
-        [&](const std::string &name, uint32_t dispatch) {
-            assert(dispatch == dispatchNodes.size());
-            const auto id = program.AddPass({name, GraphPassType::Compute, 1}).id;
-            dispatchNodes.push_back(id);
-            return id;
-        },
-        resolve,
-        [&]() -> const RenderGraphWorkStorage & { return storage; },
-    });
+    DeclareAuthoredGraphWork(program, {}, authored, {}, 8,
+                             {
+                                 [&](const std::string &name, uint32_t dispatch) {
+                                     assert(dispatch == dispatchNodes.size());
+                                     const auto id = program.AddPass({name, GraphPassType::Compute, 1}).id;
+                                     dispatchNodes.push_back(id);
+                                     return id;
+                                 },
+                                 resolve,
+                                 [&]() -> const RenderGraphWorkStorage & { return storage; },
+                             });
     assert(dispatchNodes.size() == 2);
     for (uint32_t i = 0; i < dispatchNodes.size(); ++i) {
         const auto id = dispatchNodes[i];
@@ -208,8 +243,8 @@ void CheckGroupedShadowCulling()
     const glm::vec3 sunRayDir = glm::normalize(glm::vec3(0.6f, -0.7f, -0.35f));
     lighting::ShadowFrame dirFrame{};
     dirFrame.atlasSize = 4096;
-    dirFrame.views.push_back(lighting::BuildStableDirectionalCascade(
-        1u, 3u, cam, sunRayDir, 32.0f, 112.0f, lighting::ShadowAtlasRect{0, 0, 2048, 4}));
+    dirFrame.views.push_back(lighting::BuildStableDirectionalCascade(1u, 3u, cam, sunRayDir, 32.0f, 112.0f,
+                                                                     lighting::ShadowAtlasRect{0, 0, 2048, 4}));
     assert(dirFrame.views[0].cullingPlaneCount >= 6u);
     SceneShadowMeshDemand dirDemand(dirFrame);
     DrawCall upstreamCaster{};
@@ -296,9 +331,7 @@ void CheckMaterialGraphPublication()
     auto &draw = graph.passes.emplace_back().commands.emplace_back();
     draw.type = GraphCommandType::DrawRenderers;
     draw.rendererSelection = selection;
-    const auto publish = [&] {
-        return AcquireRenderGraphPublication(graph, [](const auto &) {}, {});
-    };
+    const auto publish = [&] { return AcquireRenderGraphPublication(graph, [](const auto &) {}, {}); };
     const auto captured = [](const auto &publication) {
         return publication->passes.front().commands.front().rendererSelection;
     };
@@ -592,7 +625,8 @@ void CheckFullscreenBufferInput()
     code->resources.push_back(std::move(parameters));
     FullscreenProgram program;
     program.code = std::move(code);
-    program.schema = R"({"domain":"fullscreen","inputs":[{"name":"values","kind":"Buffer","element":"float3"}],"parameters":[]})";
+    program.SetSchema(
+        R"({"domain":"fullscreen","inputs":[{"name":"values","kind":"Buffer","element":"float3"}],"parameters":[]})");
     rhi::DeviceCaps capabilities;
     capabilities.limits.minStorageBufferOffsetAlignment = 256;
     capabilities.portable.maxStorageBufferBinding = 256;
@@ -605,8 +639,7 @@ void CheckFullscreenBufferInput()
     assert(range.offset == 256 && range.size == 32 && range.dataOffset == 8);
     assert((range.size - range.dataOffset) / layout.stride == 2);
 
-    const GraphFullscreenBufferSource capturedSource{
-        static_cast<uint32_t>(inputs[0].buffer - graph.buffers.data())};
+    const GraphFullscreenBufferSource capturedSource{static_cast<uint32_t>(inputs[0].buffer - graph.buffers.data())};
     auto replacement = graph;
     assert(RenderGraphTopologyEquals(graph, replacement));
     // ApplyPythonGraph replaces the resource vector without rebuilding the
@@ -783,6 +816,34 @@ void CheckWorldUIDepthReplay()
     invalid = graph;
     invalid.passes.back().writeDepth = "other_depth";
     assert(!BuildWorldUIDepthReplay(invalid, false, "LateLabels"));
+
+    auto deferred = graph;
+    auto &geometry = deferred.passes.front().commands.front();
+    geometry.shaderTarget = ShaderCompileTarget::GBuffer;
+    geometry.materialFilter = GraphMaterialFilter::DeferredCompatible;
+    auto fallback = opaque;
+    fallback.name = "Remaining materials";
+    fallback.clearDepth = false;
+    fallback.commands.front().materialFilter = GraphMaterialFilter::DeferredUnsupported;
+    fallback.commands.front().shaderTarget = ShaderCompileTarget::ForwardPlus;
+    deferred.passes.insert(deferred.passes.end() - 1, fallback);
+    const auto beforeFallback = BuildWorldUIDepthReplay(deferred, false, "_WorldUI");
+    assert(beforeFallback && beforeFallback->CombinedFilter() == GraphMaterialFilter::DeferredCompatible);
+    const auto afterFallback = BuildWorldUIDepthReplay(deferred, false, "LateLabels");
+    assert(afterFallback && afterFallback->CombinedFilter() == GraphMaterialFilter::All);
+    assert(afterFallback->fallbackPassName == fallback.name);
+    assert(!BuildWorldUIDepthReplay(deferred, true, "LateLabels"));
+    invalid = deferred;
+    invalid.passes[2].clearDepth = true;
+    assert(!BuildWorldUIDepthReplay(invalid, false, "LateLabels"));
+    invalid = deferred;
+    invalid.passes[2].commands.front().queueMax++;
+    assert(!BuildWorldUIDepthReplay(invalid, false, "LateLabels"));
+    invalid = deferred;
+    invalid.passes[2].commands.front().materialFilter = GraphMaterialFilter::All;
+    assert(!BuildWorldUIDepthReplay(invalid, false, "LateLabels"));
+    deferred.passes.insert(deferred.passes.end() - 1, fallback);
+    assert(!BuildWorldUIDepthReplay(deferred, false, "LateLabels"));
 
     // Replacing a graph must not invalidate its compiled replay parameters.
     graph = {};
@@ -1011,7 +1072,7 @@ void CheckFullscreenOutputs()
     auto program = std::make_shared<FullscreenProgram>();
     program->shaderId = "tests/mrt";
     program->code = code;
-    program->schema = R"({"domain":"fullscreen","inputs":[],"parameters":[]})";
+    program->SetSchema(R"({"domain":"fullscreen","inputs":[],"parameters":[]})");
     RenderGraphDescription graph;
     graph.textures = {{"first", integer[0]}, {"second", integer[1]}};
     GraphPassDesc pass;
@@ -1045,7 +1106,7 @@ void CheckFullscreenOutputs()
     sourceBinding.binding.type = rhi::BindingType::SampledTexture;
     sourceBinding.binding.sampleType = rhi::TextureSampleType::Uint;
     code->resources.push_back(sourceBinding);
-    program->schema = R"({"domain":"fullscreen","inputs":[{"name":"source_tex","kind":"UInt2D"}],"parameters":[]})";
+    program->SetSchema(R"({"domain":"fullscreen","inputs":[{"name":"source_tex","kind":"UInt2D"}],"parameters":[]})");
     graph.textures.push_back({"source", Format::RGBA32UInt});
     graph.passes[0].readTextures = {"source"};
     graph.passes[0].commands[0].inputBindings = {{"source_tex", "source"}};
@@ -1108,9 +1169,8 @@ void CheckSunShadowMaskInputs()
     graph.passes.push_back(explicitRead);
     graph.passes.push_back(implicit);
     const auto masks = ResolveGraphSunShadowMasks(graph);
-    assert(masks ==
-           (std::vector<std::string>{"", "", "first/sun_shadow_mask", "", "", "first/sun_shadow_mask",
-                                     "second/sun_shadow_mask"}));
+    assert(masks == (std::vector<std::string>{"", "", "first/sun_shadow_mask", "", "", "first/sun_shadow_mask",
+                                              "second/sun_shadow_mask"}));
     auto pass = graph.passes[5];
     graph.textures.push_back({"first/sun_shadow_mask", rhi::PixelFormat::R16SFloat});
     graph.textures.push_back({"color", rhi::PixelFormat::RGBA8UNorm});
@@ -1119,8 +1179,7 @@ void CheckSunShadowMaskInputs()
     graph.textures.push_back({"historyDepth", rhi::PixelFormat::D32SFloat});
     pass.writeColors = {{0, "color"}};
     pass.readTextures.insert(pass.readTextures.end(), {"depth", "color"});
-    pass.commands.front().inputBindings = {{"sampled_depth", "historyDepth"},
-                                           {"shadow", "first/sun_shadow_mask"}};
+    pass.commands.front().inputBindings = {{"sampled_depth", "historyDepth"}, {"shadow", "first/sun_shadow_mask"}};
     pass.commands.front().alphaBlend = true;
     pass.bufferAccesses = {{"surfaceTable", GraphBufferAccessType::StorageRead},
                            {"drawArguments", GraphBufferAccessType::IndirectRead},
@@ -1781,6 +1840,7 @@ RenderGraphDescription MakeAttachmentGraph(int secondColorSlot, uint32_t readOnl
 
 int main(int argc, char **argv)
 {
+    CheckMaterialResourceVisits();
     CheckMaterialPassResourceReads();
     CheckComputeWorkDeclarations();
     CheckCameraColorCommit();
@@ -1794,7 +1854,7 @@ int main(int argc, char **argv)
     CheckGraphTransferPlan();
     if (argc == 2 && std::string_view(argv[1]) == "--graph-buffer-contract") {
         CheckGraphBufferValidation();
-            return 0;
+        return 0;
     }
     CheckCameraHistoryResetIsolation();
     CheckFullscreenState();

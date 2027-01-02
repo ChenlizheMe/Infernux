@@ -171,18 +171,10 @@ class SceneViewPanel(
         self._gizmo_tool_mode = TOOL_TRANSLATE  # current tool mode (Python tracking)
         self._coord_space = 0  # 0=Global, 1=Local
 
-        # Scene picking cycle state (Unity-style repeated click cycling)
-        self._pick_cycle_candidates = []
-        self._pick_cycle_index = -1
-        self._pick_cycle_last_mouse = (-1.0, -1.0)
-        self._pick_cycle_last_viewport = (0, 0)
+        self._pick_cycle = None
         self._pending_scene_pick = None
 
-        # Box-select state
-        self._box_select_active = False
-        self._box_select_start = (0.0, 0.0)  # screen-space start (local to viewport)
-        self._box_select_end = (0.0, 0.0)
-        self._box_select_vp = None  # ViewportInfo when box-select started
+        self._selection_gesture = None
 
         # Focus tracking for view-owned interactions
         self._was_focused: bool = False
@@ -248,7 +240,7 @@ class SceneViewPanel(
             )
 
     def set_on_object_picked(self, callback):
-        """Set callback for scene object picking (receives object ID or 0)."""
+        """Set the viewport click handler (object ID or 0, ScenePickMode)."""
         self._on_object_picked = callback
 
     # ------------------------------------------------------------------
@@ -298,6 +290,8 @@ class SceneViewPanel(
 
     def on_disable(self):
         """Panel closed — shrink render target to save GPU memory."""
+        self._cancel_scene_selection()
+        self._pick_cycle = None
         self._world_view.reset_scene_render_sample()
         self._interrupt_gizmo_drag(commit=True)
         self._cancel_custom_handle_capture()
@@ -320,6 +314,7 @@ class SceneViewPanel(
 
     def _on_not_visible(self, ctx):
         """Window collapsed/tabbed out — mark invisible for C++ side."""
+        self._cancel_scene_selection()
         self._scene_viewport_presented = False
         self._world_view.reset_scene_render_sample()
         self._interrupt_gizmo_drag(commit=True)
@@ -369,6 +364,8 @@ class SceneViewPanel(
         # Track focus for view-owned interactions
         focused = ClosablePanel.get_active_view_id() == self.window_id
         if not focused:
+            if self._was_focused:
+                self._cancel_scene_selection()
             self._interrupt_gizmo_drag(commit=True)
             self._cancel_custom_handle_capture()
             self._end_camera_capture()
@@ -414,6 +411,8 @@ class SceneViewPanel(
         
         # Get and display scene texture
         scene_texture_id, _pixel_world, scene_interactive, _ready_world = self._query_scene_presentation()
+        if not scene_texture_id or not scene_interactive:
+            self._cancel_scene_selection()
         from infernux.engine.scene_manager import SceneFileManager
         scene_files = SceneFileManager.instance()
         from infernux.engine.play_mode import PlayModeState
@@ -482,6 +481,11 @@ class SceneViewPanel(
                 delta_time,
             )
 
+            if mode is PlayModeState.EDIT and not overlay_hovered and not (scene_files and scene_files.is_loading):
+                self._handle_prefab_drop(ctx, vp, scene_files)
+
+            if ctx.is_mouse_button_clicked(0):
+                self._cancel_scene_selection()
             gizmo_consumed = self._process_gizmo_and_camera(
                 ctx, vp, is_scene_hovered, overlay_hovered)
 
@@ -579,29 +583,16 @@ class SceneViewPanel(
         Merges world-space AABBs of all MeshRenderers on the object and its
         children. Objects without renderers use their transform position.
         """
+        from infernux.engine.interaction.scene_objects import iter_world_mesh_bounds
+
         bmin = [float('inf')] * 3
         bmax = [float('-inf')] * 3
-        found = False
+        for bounds in iter_world_mesh_bounds(game_object):
+            for i in range(3):
+                bmin[i] = min(bmin[i], bounds[i])
+                bmax[i] = max(bmax[i], bounds[i + 3])
 
-        def _collect(obj):
-            nonlocal found
-            mr = obj.get_cpp_component("MeshRenderer")
-            if mr is not None:
-                bounds = mr.get_world_bounds()
-                if len(bounds) != 6:
-                    raise ValueError("MeshRenderer world bounds must contain 6 values")
-                for i in range(3):
-                    if bounds[i] < bmin[i]:
-                        bmin[i] = bounds[i]
-                    if bounds[i + 3] > bmax[i]:
-                        bmax[i] = bounds[i + 3]
-                found = True
-            for child in obj.get_children():
-                _collect(child)
-
-        _collect(game_object)
-
-        if found:
+        if bmin[0] <= bmax[0]:
             cx = (bmin[0] + bmax[0]) * 0.5
             cy = (bmin[1] + bmax[1]) * 0.5
             cz = (bmin[2] + bmax[2]) * 0.5

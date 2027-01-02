@@ -162,7 +162,7 @@ class SceneManager
                                    uint64_t acceptedNs) noexcept;
     [[nodiscard]] std::vector<RuntimeWorld::FixedStepTimingSample> GetFixedStepTimings() const;
     void ContinueRuntimeFrames(FrameWorkOwner &work, std::chrono::steady_clock::time_point pacingDeadline,
-                               bool graphicsOpportunityUnused);
+                               bool graphicsOpportunityUnused, bool gameAwaitingDesktop = false);
     [[nodiscard]] bool HasPendingRuntimeContinuation() const noexcept
     {
         return m_runtimeContinuationNanoseconds != 0;
@@ -203,7 +203,7 @@ class SceneManager
     void SyncDraggedTransforms(float motionDeltaTime, bool requestPresentation = true);
     void RequestPausedAuthorPresentation();
     void NotifyAuthorPresentationChanged(GameObject *owner = nullptr);
-    void BeginPresentationAssetObservation();
+    void BeginPresentationAssetObservation(const std::unordered_set<std::string> &materials);
     void ObservePresentationAsset(const std::string &guid);
     void PublishAuthoredTransformsToPhysics();
     void PublishPhysicsTransformsToRenderer() noexcept;

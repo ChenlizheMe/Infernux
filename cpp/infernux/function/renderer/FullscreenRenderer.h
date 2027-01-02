@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace infernux
 {
@@ -25,13 +26,35 @@ namespace rhi
 class RendererBackendHost;
 }
 
+struct FullscreenProgramSchema
+{
+    struct Input
+    {
+        std::string kind;
+        std::string element;
+    };
+    struct Parameter
+    {
+        std::string name;
+        ShaderParameterKind kind;
+        std::vector<double> components;
+    };
+    std::vector<std::string> inputNames;
+    std::vector<Input> inputs;
+    std::vector<Parameter> parameters;
+};
+
 struct FullscreenProgram
 {
     std::string assetGuid;
     std::string shaderId;
     std::shared_ptr<const ShaderTargetCode> code;
-    std::string schema;
     bool coversEverySample = false;
+
+    // Graph lowering, history validation and pipeline creation all consume
+    // the same immutable reflection for this program revision.
+    INFERNUX_RENDER_CORE_API void SetSchema(const std::string &text);
+    [[nodiscard]] INFERNUX_RENDER_CORE_API const FullscreenProgramSchema &Schema() const;
 
     [[nodiscard]] bool UsesViewBinding(uint32_t binding) const noexcept
     {
@@ -41,6 +64,9 @@ struct FullscreenProgram
                 return true;
         return false;
     }
+
+  private:
+    std::shared_ptr<const FullscreenProgramSchema> m_schema;
 };
 
 /// Logical overrides and their target copy plans, prepared with the graph.

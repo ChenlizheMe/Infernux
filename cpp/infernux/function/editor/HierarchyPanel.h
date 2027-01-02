@@ -184,6 +184,7 @@ class HierarchyPanel : public EditorPanel
 
     // ── Pending selection (deferred left-click) ──────────────────────
     uint64_t m_pendingSelectId = 0;
+    ImVec2 m_pressedRowMin{}, m_pressedRowMax{};
     uint64_t m_pendingSceneSelectWorldId = 0;
     uint64_t m_selectedSceneWorldId = 0;
     bool m_pendingCtrl = false;
@@ -244,7 +245,7 @@ class HierarchyPanel : public EditorPanel
     void RenderItemContextMenu(InxGUIContext *ctx, GameObject *obj);
     void RenderReorderSep(InxGUIContext *ctx, const char *sepId, std::function<void(uint64_t)> onDrop,
                           float indentPx = 0.0f, bool consumeSpace = false);
-    void RenderMultiDropTarget(InxGUIContext *ctx, uint64_t parentId);
+    void RenderMultiDropTarget(InxGUIContext *ctx, GameObject *parent);
 
     // Selection
     [[nodiscard]] bool IsCtrl(InxGUIContext *ctx) const;
@@ -257,7 +258,8 @@ class HierarchyPanel : public EditorPanel
     void MoveObjectAdjacent(uint64_t draggedId, uint64_t targetId, bool after);
     void ReparentToRoot(uint64_t draggedId, uint64_t destinationWorldId = 0);
     void HandleExternalDrop(const std::string &dropType, uint64_t payload, uint64_t parentId = 0);
-    void HandleExternalDropStr(const std::string &dropType, const std::string &payload, uint64_t parentId = 0);
+    void HandleExternalDropStr(const std::string &dropType, const std::string &payload, uint64_t parentId = 0,
+                               uint64_t destinationWorldId = 0);
     bool ValidateReparent(GameObject *obj, uint64_t newParentId, GameObject *newParent);
     bool ValidateMoveAdjacent(GameObject *obj, uint64_t newParentId, GameObject *newParent);
     static bool IsDescendantOf(GameObject *potentialChild, GameObject *potentialParent);

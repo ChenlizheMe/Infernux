@@ -901,6 +901,10 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
     [[nodiscard]] bool PrepareMeshPassPipeline(const std::shared_ptr<InxMaterial> &material,
                                                const MaterialPassPipelineDescriptor &pass, bool visibleInstances,
                                                GraphMaterialFilter filter);
+    [[nodiscard]] bool PrepareMeshPassPipeline(const InxMaterial &material, MaterialRenderData &forward,
+                                               std::optional<size_t> &materialHash,
+                                               const MaterialPassPipelineDescriptor &pass, bool visibleInstances,
+                                               GraphMaterialFilter filter);
     [[nodiscard]] ShaderProgramPublication ResolveMeshPassProgram(MaterialRenderData &forward,
                                                                   ShaderCompileTarget target, bool visibleInstances,
                                                                   bool alphaClipEnabled = true);
@@ -1119,6 +1123,23 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
 
     void RecreateSwapchain();
     void ReleaseMaterialPassResolutionCache() noexcept;
+    // One view preparation owns the sources. A pipeline replacement can
+    // invalidate borrowed Forward data even before that preparation finishes.
+    struct PreparedMeshMaterial
+    {
+        // Each pass has a distinct one-based index. Its two variants are
+        // direct/visible for scene draws or skinned/rigid for shadows.
+        std::array<size_t, 2> visited{};
+        MaterialRenderData *forward = nullptr;
+        uint64_t generation = 0;
+        std::optional<size_t> hash;
+
+        MaterialRenderData *Resolve(InxVkCoreModular &core, const std::shared_ptr<InxMaterial> &material);
+    };
+    using PreparedMeshMaterials = std::unordered_map<std::shared_ptr<InxMaterial>, PreparedMeshMaterial>;
+    [[nodiscard]] bool PrepareShadowCasterPipelines(const std::vector<DrawCall> &draws, int queueMin, int queueMax,
+                                                    VkFormat depthFormat, PreparedMeshMaterials &prepared,
+                                                    size_t visit);
     void CreateUniformBuffers();
     void RecordGuiPresentation(VkCommandBuffer commandBuffer, uint32_t imageIndex);
     void ReleasePresentationGraphs();
@@ -1310,27 +1331,36 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
         }
     };
 
+    struct ResolvedMaterialPass
+    {
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+        ShaderProgramPublication program;
+        bool requiresMaterialBuffer = false;
+        bool descriptorVerifiedLive = false;
+
+        [[nodiscard]] bool IsValid() const noexcept
+        {
+            return pipeline != VK_NULL_HANDLE && layout != VK_NULL_HANDLE && descriptorSet != VK_NULL_HANDLE &&
+                   program != nullptr;
+        }
+    };
+
     struct MaterialPassResolutionCacheEntry
     {
         std::weak_ptr<InxMaterial> owner;
         MaterialPassPipelineDescriptor pipeline;
-        VkPipeline pipelineHandle = VK_NULL_HANDLE;
-        VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
-        VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
-        ShaderProgramPublication shaderProgram;
-        bool requiresMaterialBuffer = false;
-
-        [[nodiscard]] bool IsValid() const noexcept
-        {
-            return pipelineHandle != VK_NULL_HANDLE && pipelineLayout != VK_NULL_HANDLE &&
-                   descriptorSet != VK_NULL_HANDLE && shaderProgram != nullptr;
-        }
+        ResolvedMaterialPass resolved;
+        uint64_t verifiedRecording = 0;
+        uint64_t descriptorLeaseId = 0;
     };
 
     std::unordered_map<MaterialPassResolutionCacheKey, MaterialPassResolutionCacheEntry,
                        MaterialPassResolutionCacheKeyHash>
         m_materialPassResolutionCache;
     uint64_t m_materialPassResolutionCacheGeneration = 0;
+    uint64_t m_materialPassRecording = 0;
 
     // Texture cache (GPU textures keyed by name/GUID, thread-safe)
     vk::VulkanBindlessTextureTable m_bindlessTextureTable;
@@ -1693,6 +1723,7 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
         rhi::SubmissionTicket vertexUpload{};
         rhi::SubmissionTicket indexUpload{};
         uint32_t visibilityBatch = UINT32_MAX;
+        uint32_t sortOrdinal = 0;
         size_t visibilityFirst = 0;
 
         const RendererParameterBlock *ParameterIdentity() const noexcept
@@ -1701,6 +1732,21 @@ class InxVkCoreModular final : public rhi::RendererBackendHost,
         }
     };
     std::vector<SortableDrawCall> m_eligibleScratch;
+    // Only order survives a recording. The current DrawCall owners, buffer
+    // leases, pose rows and upload tickets always come from this frame.
+    struct OpaqueOrderEntry
+    {
+        size_t materialHash;
+        VkBuffer vertex;
+        VkBuffer index;
+        int renderQueue;
+        MeshIndexFormat format;
+        bool alphaClip;
+        uint32_t ordinal;
+    };
+    std::vector<OpaqueOrderEntry> m_opaqueOrder;
+    std::vector<SortableDrawCall> m_opaqueOrderScratch;
+    void SortOpaqueDraws(bool reuseOrder);
     std::vector<const RenderInstanceHistory::Pose *> m_previousMotionScratch;
     uint32_t PrepareMeshInstanceStream(const std::vector<SortableDrawCall> &eligibleDraws, bool needsInstanceAuxiliary,
                                        RenderInstanceHistory *motionHistory, uint64_t staticFilteredSequenceKey,

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -200,6 +201,22 @@ struct InxPhyGpuModel
             return articulationDriveOffset + dimensions.state[3];
         return sceneJoints.empty() ? 0u : sceneJoints.front()[1];
     }
+};
+
+/// Scene rigid bodies are already in device order. Append their rows directly
+/// and keep general hierarchy traversal for models with articulated links.
+class InxPhyGpuRigidModelBuilder
+{
+  public:
+    InxPhyGpuRigidModelBuilder(std::size_t count, std::size_t freeBodies, std::size_t kinematicBodies,
+                               std::size_t geometries);
+    void AddBody(const ModelBodyDefinition &body, bool freeJoint);
+    void AddGeometry(const ModelGeometryDefinition &geometry);
+    [[nodiscard]] InxPhyGpuModel Finish();
+
+  private:
+    InxPhyGpuModel m_model;
+    uint32_t m_massSize = 0;
 };
 
 /// Compile shared topology and initial coordinates. The source can name parents in any order.

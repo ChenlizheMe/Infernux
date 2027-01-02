@@ -860,6 +860,7 @@ void InxVkCoreModular::ReleaseActiveDrawLists() noexcept
     m_drawListActivation = 0;
 
     m_eligibleScratch.clear();
+    m_opaqueOrder.clear();
     m_shadowDrawScratch.clear();
     m_shadowBindlessIndicesScratch.clear();
     m_shadowCullGroups.Clear();
@@ -880,7 +881,6 @@ ShaderProgramPublication InxVkCoreModular::ResolveMeshPassProgram(MaterialRender
                                                                   ShaderCompileTarget target, bool visibleInstances,
                                                                   bool alphaClipEnabled)
 {
-    ShaderProgramPublication program = forward.shaderProgram;
     if (visibleInstances || target != ShaderCompileTarget::Forward || !alphaClipEnabled) {
         // A geometry publication can change the visible population without
         // changing the committed shader. Skip entry lookup and the owning
@@ -907,13 +907,14 @@ ShaderProgramPublication InxVkCoreModular::ResolveMeshPassProgram(MaterialRender
             }
             return {};
         }
-        program = m_shaderCache.MaterializeProgramVariant(artifact, target, forward.shaderProgram, visibleInstances,
-                                                          alphaClipEnabled);
+        auto program = m_shaderCache.MaterializeProgramVariant(artifact, target, forward.shaderProgram,
+                                                               visibleInstances, alphaClipEnabled);
         if (!program)
             return {};
         forward.meshPassPrograms.emplace_back(slot, program);
+        return program;
     }
-    return program;
+    return forward.shaderProgram;
 }
 
 bool InxVkCoreModular::PrepareMeshPassPipeline(const std::shared_ptr<InxMaterial> &material,
@@ -921,11 +922,83 @@ bool InxVkCoreModular::PrepareMeshPassPipeline(const std::shared_ptr<InxMaterial
                                                GraphMaterialFilter filter)
 {
     auto *forward = ResolveMeshMaterial(material);
-    if (!forward || !SceneDrawMatchesMaterial(filter, forward->shaderArtifact.get()))
+    std::optional<size_t> hash;
+    return !forward || PrepareMeshPassPipeline(*material, *forward, hash, pass, visibleInstances, filter);
+}
+
+bool InxVkCoreModular::PrepareMeshPassPipeline(const InxMaterial &material, MaterialRenderData &forward,
+                                               std::optional<size_t> &materialHash,
+                                               const MaterialPassPipelineDescriptor &pass, bool visibleInstances,
+                                               GraphMaterialFilter filter)
+{
+    if (!SceneDrawMatchesMaterial(filter, forward.shaderArtifact.get()))
         return true;
     const auto program =
-        ResolveMeshPassProgram(*forward, pass.target, visibleInstances, material->GetRenderState().alphaClipEnabled);
-    return !program || m_materialPipelineManager.PrepareScenePassPipeline(*material, program, pass);
+        ResolveMeshPassProgram(forward, pass.target, visibleInstances, material.GetRenderState().alphaClipEnabled);
+    if (!program)
+        return true;
+    if (!materialHash)
+        materialHash = material.GetPipelineHash();
+    return m_materialPipelineManager.PrepareScenePassPipeline(material, *materialHash, program, pass);
+}
+
+void InxVkCoreModular::SortOpaqueDraws(bool reuseOrder)
+{
+    const auto less = [](const SortableDrawCall &a, const SortableDrawCall &b) {
+        const bool clipA = a.material && a.material->GetRenderState().alphaClipEnabled;
+        const bool clipB = b.material && b.material->GetRenderState().alphaClipEnabled;
+        if (clipA != clipB)
+            return !clipA;
+        const int qA = a.material ? a.material->GetRenderState().renderQueue : 0;
+        const int qB = b.material ? b.material->GetRenderState().renderQueue : 0;
+        if (qA != qB)
+            return qA < qB;
+        if (a.materialHash != b.materialHash)
+            return a.materialHash < b.materialHash;
+        if (a.vertexBuf != b.vertexBuf)
+            return a.vertexBuf < b.vertexBuf;
+        if (a.indexBuf != b.indexBuf)
+            return a.indexBuf < b.indexBuf;
+        return static_cast<uint32_t>(a.indexFormat) < static_cast<uint32_t>(b.indexFormat);
+    };
+    auto &draws = m_eligibleScratch;
+    if (std::is_sorted(draws.begin(), draws.end(), less))
+        return;
+
+    // Visibility groups by material address and geometry, while opaque
+    // passes sort by material hash. Keep the exact permutation of an
+    // unchanged comparator input, including the order of equivalent keys.
+    if (!reuseOrder || draws.size() < 256 || draws.size() > UINT32_MAX) {
+        std::sort(draws.begin(), draws.end(), less);
+        return;
+    }
+    const auto matches = [](const OpaqueOrderEntry &key, const SortableDrawCall &draw) {
+        return key.materialHash == draw.materialHash && key.vertex == draw.vertexBuf && key.index == draw.indexBuf &&
+               key.format == draw.indexFormat &&
+               key.renderQueue == (draw.material ? draw.material->GetRenderState().renderQueue : 0) &&
+               key.alphaClip == (draw.material && draw.material->GetRenderState().alphaClipEnabled);
+    };
+    if (m_opaqueOrder.size() == draws.size() &&
+        std::equal(m_opaqueOrder.begin(), m_opaqueOrder.end(), draws.begin(), matches)) {
+        m_opaqueOrderScratch.reserve(draws.size());
+        for (const auto &key : m_opaqueOrder)
+            m_opaqueOrderScratch.push_back(draws[key.ordinal]);
+        draws.swap(m_opaqueOrderScratch);
+        m_opaqueOrderScratch.clear();
+        return;
+    }
+
+    m_opaqueOrder.clear();
+    m_opaqueOrder.reserve(draws.size());
+    for (auto &draw : draws) {
+        draw.sortOrdinal = static_cast<uint32_t>(m_opaqueOrder.size());
+        m_opaqueOrder.push_back({draw.materialHash, draw.vertexBuf, draw.indexBuf,
+                                 draw.material ? draw.material->GetRenderState().renderQueue : 0, draw.indexFormat,
+                                 draw.material && draw.material->GetRenderState().alphaClipEnabled, 0});
+    }
+    std::sort(draws.begin(), draws.end(), less);
+    for (size_t i = 0; i < draws.size(); ++i)
+        m_opaqueOrder[i].ordinal = draws[i].sortOrdinal;
 }
 
 void InxVkCoreModular::DrawSceneFiltered(
@@ -1329,56 +1402,11 @@ void InxVkCoreModular::DrawSceneFiltered(
     // instance batch. The sorted matrix stream determines blend order.
     const bool skipUniformBatchSort = uniformBatch && sortMode != "back_to_front";
     if (m_eligibleScratch.size() > 1 && !skipUniformBatchSort && !preserveOrder) {
-        // In left-handed view space: near objects have small positive Z, far
-        // objects have larger positive Z.
-        if (sortMode == "front_to_back") {
-            // Group by material + vertex/index buffer pair only (no depth).
-            // This order is stable across frames for static material assignments,
-            // so is_sorted() returns true and std::sort is skipped entirely.
-            auto cmp = [](const SortableDrawCall &a, const SortableDrawCall &b) {
-                const bool clipA = a.material && a.material->GetRenderState().alphaClipEnabled;
-                const bool clipB = b.material && b.material->GetRenderState().alphaClipEnabled;
-                if (clipA != clipB)
-                    return !clipA;
-                const int qA = a.material ? a.material->GetRenderState().renderQueue : 0;
-                const int qB = b.material ? b.material->GetRenderState().renderQueue : 0;
-                if (qA != qB)
-                    return qA < qB;
-                if (a.materialHash != b.materialHash)
-                    return a.materialHash < b.materialHash;
-                if (a.vertexBuf != b.vertexBuf)
-                    return a.vertexBuf < b.vertexBuf;
-                if (a.indexBuf != b.indexBuf)
-                    return a.indexBuf < b.indexBuf;
-                return static_cast<uint32_t>(a.indexFormat) < static_cast<uint32_t>(b.indexFormat);
-            };
-            if (!std::is_sorted(m_eligibleScratch.begin(), m_eligibleScratch.end(), cmp)) {
-                std::sort(m_eligibleScratch.begin(), m_eligibleScratch.end(), cmp);
-            }
-        } else if (sortMode == "back_to_front") {
+        if (sortMode == "back_to_front") {
             SortSceneDrawsBackToFront(m_eligibleScratch, &SortableDrawCall::sortKey,
                                       [](const auto &entry) -> const DrawCall & { return *entry.dc; });
         } else {
-            auto cmp = [](const SortableDrawCall &a, const SortableDrawCall &b) {
-                const bool clipA = a.material && a.material->GetRenderState().alphaClipEnabled;
-                const bool clipB = b.material && b.material->GetRenderState().alphaClipEnabled;
-                if (clipA != clipB)
-                    return !clipA;
-                const int qA = a.material ? a.material->GetRenderState().renderQueue : 0;
-                const int qB = b.material ? b.material->GetRenderState().renderQueue : 0;
-                if (qA != qB)
-                    return qA < qB;
-                if (a.materialHash != b.materialHash)
-                    return a.materialHash < b.materialHash;
-                if (a.vertexBuf != b.vertexBuf)
-                    return a.vertexBuf < b.vertexBuf;
-                if (a.indexBuf != b.indexBuf)
-                    return a.indexBuf < b.indexBuf;
-                return static_cast<uint32_t>(a.indexFormat) < static_cast<uint32_t>(b.indexFormat);
-            };
-            if (!std::is_sorted(m_eligibleScratch.begin(), m_eligibleScratch.end(), cmp)) {
-                std::sort(m_eligibleScratch.begin(), m_eligibleScratch.end(), cmp);
-            }
+            SortOpaqueDraws(meshVisibility != nullptr);
         }
     } // size() > 1
 
@@ -1430,9 +1458,8 @@ void InxVkCoreModular::DrawSceneFiltered(
     VkPipeline currentPipeline = VK_NULL_HANDLE;
     VkPipelineLayout currentLayout = VK_NULL_HANDLE;
     VkDescriptorSet currentDescriptorSet = VK_NULL_HANDLE;
-    VkPipelineLayout perViewLayout = VK_NULL_HANDLE;
     VkDescriptorSet currentGlobalsSet = VK_NULL_HANDLE;
-    VkPipelineLayout globalsPipelineLayout = VK_NULL_HANDLE;
+    VkDescriptorSet currentBindlessSet = VK_NULL_HANDLE;
     InxMaterial *currentMaterialRaw = nullptr;
     VkBuffer currentVertexBuffer = VK_NULL_HANDLE;
     VkBuffer currentIndexBuffer = VK_NULL_HANDLE;
@@ -1440,29 +1467,12 @@ void InxVkCoreModular::DrawSceneFiltered(
     uint64_t issuedDraws = 0;
     auto *uploadReads = vk::SubmissionReadScope::Current(cmdBuf);
 
-    struct ResolvedMaterialPass
-    {
-        VkPipeline pipeline = VK_NULL_HANDLE;
-        VkPipelineLayout layout = VK_NULL_HANDLE;
-        VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
-        ShaderProgramPublication program;
-        bool requiresMaterialBuffer = false;
-        bool descriptorVerifiedLive = false;
+    // A recording borrows the existing pass entry. Rehashing the cache keeps
+    // references stable, and invalidating pipelines drops both shortcuts.
+    using MaterialNode = decltype(m_materialPassResolutionCache)::value_type;
+    std::array<const MaterialNode *, 2> previousMaterials{};
+    const auto recording = ++m_materialPassRecording;
 
-        [[nodiscard]] bool IsValid() const noexcept
-        {
-            return pipeline != VK_NULL_HANDLE && layout != VK_NULL_HANDLE && descriptorSet != VK_NULL_HANDLE &&
-                   program != nullptr;
-        }
-    };
-
-    std::array<std::unordered_map<const InxMaterial *, ResolvedMaterialPass>, 2> materialCaches;
-    // Draw count is not a useful estimate of unique materials. Reserving one
-    // hash bucket per instance wastes memory when renderers share a material.
-    const size_t expectedUniqueMaterials = std::min<size_t>(totalEligible, 256);
-    materialCaches[0].reserve(expectedUniqueMaterials);
-    if (meshVisibility)
-        materialCaches[1].reserve(expectedUniqueMaterials);
     size_t materialResolveCalls = 0;
     size_t materialCacheHits = 0;
     size_t materialUpdateCalls = 0;
@@ -1471,6 +1481,7 @@ void InxVkCoreModular::DrawSceneFiltered(
         const uint64_t publicationGeneration = m_materialPipelineManager.GetPipelinePublicationGeneration();
         if (m_materialPassResolutionCacheGeneration == publicationGeneration)
             return;
+        previousMaterials.fill(nullptr);
         ReleaseMaterialPassResolutionCache();
         m_materialPassResolutionCacheGeneration = publicationGeneration;
     };
@@ -1532,68 +1543,87 @@ void InxVkCoreModular::DrawSceneFiltered(
                 false};
     };
 
-    const auto resolveCachedMaterialPass = [&](const std::shared_ptr<InxMaterial> &owner, bool visibleInstances) {
+    const ResolvedMaterialPass invalidMaterialPass{};
+    const auto activePassHash = MaterialPassPipelineDescriptorHash{}(activePass);
+    const auto resolveCachedMaterialPass = [&](const std::shared_ptr<InxMaterial> &owner,
+                                               bool visibleInstances) -> const ResolvedMaterialPass & {
         if (!owner)
-            return ResolvedMaterialPass{};
+            return invalidMaterialPass;
 
         syncPersistentMaterialPassCache();
-        auto &resolvedMaterialCache = materialCaches[visibleInstances];
-        const auto cacheIt = resolvedMaterialCache.find(owner.get());
-        if (cacheIt != resolvedMaterialCache.end()) {
+        auto &previous = previousMaterials[visibleInstances];
+        if (previous && previous->first.material == owner.get()) {
             ++materialCacheHits;
-            return cacheIt->second;
+            return previous->second.resolved;
         }
 
-        // Both sampled textures and storage buffers can publish another
-        // allocation without changing material properties. Resolve them before
-        // any draw in this list borrows the cached descriptor.
-        const bool propertiesChanged = owner->IsPropertiesDirty() ||
-                                       m_materialPipelineManager.HasPendingTextureProperties(owner->GetMaterialKey());
+        const MaterialPassResolutionCacheKey key{owner.get(), activePassHash, visibleInstances};
+        auto it = m_materialPassResolutionCache.find(key);
+        if (it != m_materialPassResolutionCache.end() && it->second.verifiedRecording == recording) {
+            ++materialCacheHits;
+            previous = &*it;
+            return it->second.resolved;
+        }
+
+        // Passes share the material's forward descriptor. Use its live handle
+        // for both liveness and texture publication checks on a cache hit.
+        bool refresh = owner->IsPropertiesDirty();
+        if (it != m_materialPassResolutionCache.end()) {
+            auto &cached = it->second;
+            if (!cached.owner.expired() && cached.pipeline == activePass && !owner->IsPipelineDirty()) {
+                const auto *descriptor = m_materialPipelineManager.GetDescriptorManager().FindLiveDescriptorSet(
+                    cached.resolved.descriptorSet);
+                if (descriptor && descriptor->isValid && cached.descriptorLeaseId != 0 &&
+                    cached.descriptorLeaseId == descriptor->descriptorLease.id) {
+                    refresh = refresh || descriptor->NeedsTextureRefresh();
+                    if (!refresh && owner->GetBuffers().empty()) {
+                        ++materialCacheHits;
+                        cached.resolved.descriptorVerifiedLive = true;
+                        cached.verifiedRecording = recording;
+                        previous = &*it;
+                        return cached.resolved;
+                    }
+                }
+            }
+        }
+
+        // Storage buffer allocations can change independently of material
+        // versions. Check them before reusing a pass with an unchanged handle.
         MaterialRenderData *forward = nullptr;
-        if (propertiesChanged || !owner->GetBuffers().empty()) {
+        if (refresh || !owner->GetBuffers().empty()) {
             forward = ResolveMeshMaterial(owner);
             if (!forward)
-                return ResolvedMaterialPass{};
-            materialUpdateCalls += propertiesChanged;
+                return invalidMaterialPass;
+            materialUpdateCalls += refresh;
             syncPersistentMaterialPassCache();
-        }
-
-        const MaterialPassResolutionCacheKey persistentKey{
-            owner.get(), MaterialPassPipelineDescriptorHash{}(activePass), visibleInstances};
-        const auto persistentIt = m_materialPassResolutionCache.find(persistentKey);
-        if (persistentIt != m_materialPassResolutionCache.end()) {
-            auto &cached = persistentIt->second;
-            const auto cachedOwner = cached.owner.lock();
-            const bool cacheUsable = cachedOwner && cachedOwner.get() == owner.get() && cached.pipeline == activePass &&
-                                     !owner->IsPipelineDirty() && cached.IsValid() &&
-                                     m_materialPipelineManager.IsDescriptorSetLive(cached.descriptorSet);
-            if (cacheUsable) {
-                ++materialCacheHits;
-                const ResolvedMaterialPass resolved{cached.pipelineHandle,         cached.pipelineLayout,
-                                                    cached.descriptorSet,          cached.shaderProgram,
-                                                    cached.requiresMaterialBuffer, true};
-                resolvedMaterialCache.emplace(owner.get(), resolved);
-                return resolved;
+            it = m_materialPassResolutionCache.find(key);
+            if (it != m_materialPassResolutionCache.end()) {
+                auto &cached = it->second;
+                if (!cached.owner.expired() && cached.pipeline == activePass && !owner->IsPipelineDirty() &&
+                    cached.resolved.descriptorSet == forward->descriptorSet && forward->materialDescSet &&
+                    cached.descriptorLeaseId == forward->materialDescSet->descriptorLease.id) {
+                    ++materialCacheHits;
+                    cached.resolved.descriptorVerifiedLive = true;
+                    cached.verifiedRecording = recording;
+                    previous = &*it;
+                    return cached.resolved;
+                }
             }
-            m_materialPassResolutionCache.erase(persistentIt);
         }
 
         ++materialResolveCalls;
         ResolvedMaterialPass resolved = resolveMaterialPass(owner, visibleInstances, forward);
-        if (resolved.IsValid()) {
-            resolved.descriptorVerifiedLive = m_materialPipelineManager.IsDescriptorSetLive(resolved.descriptorSet);
-            resolvedMaterialCache.emplace(owner.get(), resolved);
-            MaterialPassResolutionCacheEntry cached;
-            cached.owner = owner;
-            cached.pipeline = activePass;
-            cached.pipelineHandle = resolved.pipeline;
-            cached.pipelineLayout = resolved.layout;
-            cached.descriptorSet = resolved.descriptorSet;
-            cached.shaderProgram = resolved.program;
-            cached.requiresMaterialBuffer = resolved.requiresMaterialBuffer;
-            m_materialPassResolutionCache[persistentKey] = std::move(cached);
-        }
-        return resolved;
+        if (!resolved.IsValid())
+            return invalidMaterialPass;
+        syncPersistentMaterialPassCache();
+        // Vulkan can reuse a retired handle for a different material between recordings.
+        const auto *descriptor =
+            m_materialPipelineManager.GetDescriptorManager().FindLiveDescriptorSet(resolved.descriptorSet);
+        resolved.descriptorVerifiedLive = descriptor != nullptr;
+        MaterialPassResolutionCacheEntry cached{owner, activePass, std::move(resolved), recording,
+                                                descriptor ? descriptor->descriptorLease.id : 0};
+        previous = &*m_materialPassResolutionCache.insert_or_assign(key, std::move(cached)).first;
+        return previous->second.resolved;
     };
 
     // Instance preparation can replace the shared streams. Resolve their
@@ -1603,10 +1633,12 @@ void InxVkCoreModular::DrawSceneFiltered(
 
     const auto previousPose = [&](size_t index) -> const RenderPoseBinding & {
         const auto &draw = *eligibleDraws[index].dc;
-        const auto *previous =
-            motionHistory ? (hasDirect ? m_previousMotionScratch[index]
-                                       : motionHistory->Previous(draw.identity, draw.skinContinuity, draw.devicePose))
-                          : nullptr;
+        // Ordinary transforms already have their history in the instance
+        // stream. Device poses need a fresh lookup here because recording an
+        // earlier batch can grow the history table and relocate its entries.
+        if (!draw.devicePose.value || !motionHistory)
+            return draw.devicePose;
+        const auto *previous = motionHistory->Previous(draw.identity, draw.skinContinuity, draw.devicePose);
         return previous ? previous->devicePose : draw.devicePose;
     };
     const auto samePoseSources = [&](size_t first, size_t second) {
@@ -1630,6 +1662,7 @@ void InxVkCoreModular::DrawSceneFiltered(
     // Resolve once, after instance preparation has finished replacing streams.
     VkBuffer visibleInstances = VK_NULL_HANDLE;
     VkBuffer indirectArguments = VK_NULL_HANDLE;
+    VkDescriptorSet visibleGlobals = VK_NULL_HANDLE;
     auto emitBatch = [&]() {
         if (batchInstanceCount == 0)
             return;
@@ -1654,7 +1687,15 @@ void InxVkCoreModular::DrawSceneFiltered(
                 indirectArguments = device.Resolve(gpu.Arguments());
             }
             const VkDeviceSize offset = gpu.VisibleByteOffset(first.visibilityBatch);
-            vkCmdBindVertexBuffers(cmdBuf, MeshVisibleInstanceBuffer, 1, &visibleInstances, &offset);
+            // The visible-instance stream follows the mesh stream. When both
+            // change, record them together without changing either byte offset.
+            static_assert(MeshVisibleInstanceBuffer == 1);
+            const uint32_t firstBinding = first.vertexBuf == currentVertexBuffer ? 1u : 0u;
+            const VkBuffer buffers[] = {first.vertexBuf, visibleInstances};
+            const VkDeviceSize offsets[] = {0, offset};
+            vkCmdBindVertexBuffers(cmdBuf, firstBinding, 2 - firstBinding, buffers + firstBinding,
+                                   offsets + firstBinding);
+            currentVertexBuffer = first.vertexBuf;
             vkCmdDrawIndexedIndirect(cmdBuf, indirectArguments,
                                      VkDeviceSize(first.visibilityBatch) * SceneMeshVisibilityFrame::ArgumentStride, 1,
                                      SceneMeshVisibilityFrame::ArgumentStride);
@@ -1715,7 +1756,7 @@ void InxVkCoreModular::DrawSceneFiltered(
         // incrementing a shared_ptr reference count for every instance.
         const std::shared_ptr<InxMaterial> *matOwner = entry.materialOwner;
         InxMaterial *matRaw = matOwner->get();
-        ResolvedMaterialPass resolved = resolveCachedMaterialPass(*matOwner, indirect);
+        const auto &resolved = resolveCachedMaterialPass(*matOwner, indirect);
         // Missing authored materials use the default at extraction. A rejected
         // explicit program retains its own accepted publication or suspends;
         // substituting another shader here breaks all-pass coverage and ABI.
@@ -1736,6 +1777,8 @@ void InxVkCoreModular::DrawSceneFiltered(
             continue;
         }
 
+        VkDescriptorSet descriptorSet = resolved.descriptorSet;
+        bool descriptorVerifiedLive = resolved.descriptorVerifiedLive;
         if (entry.ParameterIdentity() && matRaw == entry.material) {
             MaterialDescriptorSet *rendererDescriptor =
                 m_materialPipelineManager.GetDescriptorManager().GetOrCreateRendererDescriptorSet(
@@ -1745,13 +1788,12 @@ void InxVkCoreModular::DrawSceneFiltered(
                 emitBatch();
                 continue;
             }
-            resolved.descriptorSet = rendererDescriptor->descriptorSet;
-            resolved.descriptorVerifiedLive = false;
+            descriptorSet = rendererDescriptor->descriptorSet;
+            descriptorVerifiedLive = false;
         }
 
         VkPipeline pipeline = resolved.pipeline;
         VkPipelineLayout pipelineLayout = resolved.layout;
-        VkDescriptorSet descriptorSet = resolved.descriptorSet;
         if (dc.devicePose.value && !resolved.program->UsesDevicePoseABI()) {
             if (m_reportedPosePrograms.insert(resolved.program->GetShaderId()).second)
                 INXLOG_ERROR("Material '", matRaw->GetName(),
@@ -1759,8 +1801,15 @@ void InxVkCoreModular::DrawSceneFiltered(
             emitBatch();
             continue;
         }
-        const VkDescriptorSet poseGlobals = ResolvePoseGlobalsBinding(globalsDescSet, dc.devicePose, previousPose(idx),
-                                                                      indirect ? meshVisibility->active : nullptr);
+        VkDescriptorSet poseGlobals = globalsDescSet;
+        if (dc.devicePose.value) {
+            poseGlobals = ResolvePoseGlobalsBinding(globalsDescSet, dc.devicePose, previousPose(idx),
+                                                    indirect ? meshVisibility->active : nullptr);
+        } else if (indirect) {
+            if (!visibleGlobals)
+                visibleGlobals = ResolvePoseGlobalsBinding(globalsDescSet, {}, {}, meshVisibility->active);
+            poseGlobals = visibleGlobals;
+        }
 
         if (resolved.requiresMaterialBuffer &&
             !m_materialPipelineManager.GetDescriptorManager().IsDescriptorSetComplete(descriptorSet)) {
@@ -1821,12 +1870,13 @@ void InxVkCoreModular::DrawSceneFiltered(
 
         if (matRaw != currentMaterialRaw) {
             currentMaterialRaw = matRaw;
-            currentLayout = VK_NULL_HANDLE;
             currentDescriptorSet = VK_NULL_HANDLE;
         }
 
+        const ShaderProgram *program = resolved.program.get();
+        ShaderProgramPublication refreshedProgram;
         if (descriptorSet != currentDescriptorSet || pipelineLayout != currentLayout) {
-            if (!resolved.descriptorVerifiedLive && !m_materialPipelineManager.IsDescriptorSetLive(descriptorSet)) {
+            if (!descriptorVerifiedLive && !m_materialPipelineManager.IsDescriptorSetLive(descriptorSet)) {
                 static int staleSet0WarnCount = 0;
                 if (staleSet0WarnCount++ < 32) {
                     const uint64_t rawHandle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(descriptorSet));
@@ -1835,11 +1885,13 @@ void InxVkCoreModular::DrawSceneFiltered(
                                 "' -- forcing pipeline refresh");
                 }
 
-                resolved = resolveMaterialPass(*matOwner, indirect);
-                if (resolved.IsValid()) {
-                    pipeline = resolved.pipeline;
-                    pipelineLayout = resolved.layout;
-                    descriptorSet = resolved.descriptorSet;
+                auto refreshed = resolveMaterialPass(*matOwner, indirect);
+                if (refreshed.IsValid()) {
+                    pipeline = refreshed.pipeline;
+                    pipelineLayout = refreshed.layout;
+                    descriptorSet = refreshed.descriptorSet;
+                    refreshedProgram = std::move(refreshed.program);
+                    program = refreshedProgram.get();
                     if (pipeline != currentPipeline) {
                         vk::RenderStatisticsScope::BindGraphicsPipeline(cmdBuf, pipeline);
                         currentPipeline = pipeline;
@@ -1852,32 +1904,11 @@ void InxVkCoreModular::DrawSceneFiltered(
                 }
             }
 
-            vkdebug::CmdBindDescriptorSetsTracked("VkCoreDraw.DrawSceneFiltered.Set0", cmdBuf,
-                                                  VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSet,
-                                                  0, nullptr);
-            currentDescriptorSet = descriptorSet;
-            currentLayout = pipelineLayout;
-
-            const ShaderProgram *program = resolved.program.get();
-            // A set 0 rebind with the same pipeline layout leaves the view
-            // descriptor set bound across material changes.
-            const bool viewLayoutChanged = perViewLayout != pipelineLayout;
-            perViewLayout = pipelineLayout;
-
-            if (viewLayoutChanged && program && program->HasDeclaredDescriptorSet(1)) {
-                vkdebug::CmdBindDescriptorSetsTracked("VkCoreDraw.DrawSceneFiltered.Set1", cmdBuf,
-                                                      VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 1, 1,
-                                                      &perViewDescriptorSet, 0, nullptr);
-            }
-
-            // Bindless material shaders opt into the canonical device-global
-            // texture table at set 3. Existing bounded and preview/special
-            // shaders do not declare this set and therefore keep their old
-            // descriptor path unchanged.
-            if (program && program->UsesBindlessTextureABI()) {
+            VkDescriptorSet bindlessSet = VK_NULL_HANDLE;
+            if (program->UsesBindlessTextureABI()) {
                 auto &rhiDevice = m_backend.Device().GetRhiDevice();
                 const auto bindlessBinding = rhiDevice.GetBindlessTextureTableBinding();
-                const VkDescriptorSet bindlessSet = rhiDevice.Resolve(bindlessBinding.group);
+                bindlessSet = rhiDevice.Resolve(bindlessBinding.group);
                 if (bindlessSet == VK_NULL_HANDLE) {
                     static int missingBindlessSetErrorCount = 0;
                     if (missingBindlessSetErrorCount++ < 8) {
@@ -1888,36 +1919,53 @@ void InxVkCoreModular::DrawSceneFiltered(
                     currentDescriptorSet = VK_NULL_HANDLE;
                     currentLayout = VK_NULL_HANDLE;
                     continue;
-                } else {
-                    vkdebug::CmdBindDescriptorSetsTracked(
-                        "VkCoreDraw.DrawSceneFiltered.BindlessTextures", cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                        pipelineLayout, ShaderProgram::BindlessTextureSet, 1, &bindlessSet, 0, nullptr);
-
-                    const auto *textureIndices =
-                        m_materialPipelineManager.GetDescriptorManager().GetBindlessTextureIndices(descriptorSet);
-                    rhiDevice.MarkBindlessTexturesUsed(
-                        textureIndices && !textureIndices->empty() ? textureIndices->data() : nullptr,
-                        textureIndices ? textureIndices->size() : 0);
                 }
+                // Each material reads its own textures even when the device
+                // table stays bound across multiple draws.
+                const auto *indices =
+                    m_materialPipelineManager.GetDescriptorManager().GetBindlessTextureIndices(descriptorSet);
+                rhiDevice.MarkBindlessTexturesUsed(indices && !indices->empty() ? indices->data() : nullptr,
+                                                   indices ? indices->size() : 0);
             }
+
+            // On a layout switch bind only the contiguous declared prefix.
+            // Sparse shaders bind their remaining sets separately.
+            const bool layoutChanged = currentLayout != pipelineLayout;
+            const bool bindView = layoutChanged && program->HasDeclaredDescriptorSet(1);
+            const bool bindGlobals = bindView && program->HasDeclaredDescriptorSet(2);
+            const bool bindTable = bindlessSet && (layoutChanged || bindlessSet != currentBindlessSet);
+            const std::array sets = {descriptorSet, perViewDescriptorSet, poseGlobals, bindlessSet};
+            const uint32_t count = bindGlobals ? (bindTable ? 4u : 3u) : (bindView ? 2u : 1u);
+            vkdebug::CmdBindDescriptorSetsTracked("VkCoreDraw.DrawSceneFiltered.Material", cmdBuf,
+                                                  VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, count,
+                                                  sets.data(), 0, nullptr);
+            if (bindTable && !bindGlobals) {
+                vkdebug::CmdBindDescriptorSetsTracked("VkCoreDraw.DrawSceneFiltered.BindlessTextures", cmdBuf,
+                                                      VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
+                                                      ShaderProgram::BindlessTextureSet, 1, &bindlessSet, 0, nullptr);
+            }
+            if (layoutChanged)
+                currentGlobalsSet = bindGlobals ? poseGlobals : VK_NULL_HANDLE;
+            currentBindlessSet = bindlessSet;
+            currentDescriptorSet = descriptorSet;
+            currentLayout = pipelineLayout;
         }
 
-        if (resolved.program->HasDeclaredDescriptorSet(2) &&
-            (currentGlobalsSet != poseGlobals || globalsPipelineLayout != pipelineLayout)) {
+        if (currentGlobalsSet != poseGlobals && program->HasDeclaredDescriptorSet(2)) {
             vkdebug::CmdBindDescriptorSetsTracked("VkCoreDraw.DrawSceneFiltered.Set2", cmdBuf,
                                                   VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 2, 1, &poseGlobals,
                                                   0, nullptr);
             currentGlobalsSet = poseGlobals;
-            globalsPipelineLayout = pipelineLayout;
         }
 
         if (vb != currentVertexBuffer) {
             if (uploadReads)
                 uploadReads->Add(entry.vertexUpload, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT);
-            VkBuffer vertBuffers[] = {vb};
-            VkDeviceSize vbOffsets[] = {0};
-            vkCmdBindVertexBuffers(cmdBuf, 0, 1, vertBuffers, vbOffsets);
-            currentVertexBuffer = vb;
+            if (!indirect) {
+                const VkDeviceSize offset = 0;
+                vkCmdBindVertexBuffers(cmdBuf, 0, 1, &vb, &offset);
+                currentVertexBuffer = vb;
+            }
         }
         if (entry.indexBuf != currentIndexBuffer || entry.indexFormat != currentIndexFormat) {
             if (uploadReads)
@@ -1934,7 +1982,7 @@ void InxVkCoreModular::DrawSceneFiltered(
         batchIndexCount = effectiveIndexCount;
         batchVertexStart = dc.vertexStart;
         batchPipelineLayout = pipelineLayout;
-        batchUsesPushConstants = resolved.program->HasVertexPushConstants();
+        batchUsesPushConstants = program->HasVertexPushConstants();
         if (uniformBatch && allowBatching) {
             batchInstanceCount = static_cast<uint32_t>(totalEligible);
             break;

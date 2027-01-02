@@ -78,7 +78,8 @@ class Renderer:
         return command
 
     def begin_world_object(
-        self, obj, pivot_x, pivot_y, always_on_top=False, billboard=False, constant_screen_size=False
+        self, obj, pivot_x, pivot_y, always_on_top=False, billboard=False, constant_screen_size=False,
+        ignored_occluder_id=0,
     ):
         policies = {}
         if always_on_top:
@@ -87,6 +88,8 @@ class Renderer:
             policies["billboard"] = True
         if constant_screen_size:
             policies["constant_screen_size"] = True
+        if ignored_occluder_id:
+            policies["ignored_occluder_id"] = ignored_occluder_id
         command = ("world_object", (obj, pivot_x, pivot_y), policies)
         if self.capture is None:
             self.commands.append(self.resolve(command))
@@ -208,6 +211,7 @@ def ui(scene, monkeypatch, request):
         is_paused=lambda: False,
         _is_executing_step=lambda: False,
         get_runtime_persistent_scene=lambda: None,
+        _get_preview_scenes=lambda: (),
         scene_count=1,
         get_scene_at=lambda index: scene if index == 0 else None,
     )
@@ -672,6 +676,83 @@ def test_unrelated_scene_edits_retain_screen_geometry(ui, monkeypatch):
     ui.matches_fresh()
 
 
+@pytest.mark.parametrize("ui", [True], indirect=True, ids=["world"])
+def test_unrelated_scene_edits_retain_world_geometry(ui):
+    from infernux.lib import Vector3
+    from infernux.ui import UIGroup, UICanvas
+
+    first, second = ui.add(), ui.add()
+    first.text, second.text = "first", "second"
+    original = ui.frame()[1]
+    captures = ui.renderer.captures
+    prop = ui.scene.create_game_object("Unrelated projectile")
+    assert ui.frame() == (False, [])
+    prop.active = False
+    assert ui.frame() == (False, [])
+    prop.set_parent(ui.scene.create_game_object("Unrelated parent"))
+    assert ui.frame() == (False, [])
+    ui.scene.destroy_game_object(prop)
+    ui.scene.process_pending_destroys()
+    assert ui.frame() == (False, [])
+    assert ui.renderer.captures == captures
+
+    second.transform.set_as_first_sibling()
+    reordered = ui.matches_fresh()
+    assert [args[5] for name, args, _ in reordered if name == "add_text"] == ["second", "first"]
+    first.transform.set_as_first_sibling()
+    assert ui.matches_fresh() == original
+
+    # A new parent can change inherited opacity without changing draw order.
+    outside = ui.scene.create_game_object("Group outside the UI")
+    outside.add_component(UIGroup).alpha = .25
+    ui.root.set_parent(outside)
+    faded = ui.matches_fresh()
+    assert [args[9] for name, args, _ in faded if name == "add_text"] == [.25, .25]
+    outside.active = False
+    assert ui.matches_fresh() == []
+    outside.active = True
+    assert ui.matches_fresh() == faded
+    outside.remove_py_component(outside.get_component(UIGroup))
+    assert ui.matches_fresh() == original
+
+    world = int(ui.scene._runtime_world_id)
+    canvas = ui.scene.create_game_object("HUD")
+    canvas.add_component(UICanvas)
+    ui.add(parent=canvas)
+
+    def publish(frame):
+        ui.renderer.commands.clear()
+        ui.extracted.clear()
+        ui.submission.submit(force=True, world_id=world, target_size=(1, 1),
+                             capture_key=(world, 1, frame, 0, 0), world_only=True)
+        return list(ui.renderer.commands)
+
+    assert publish(1) == original
+    ui.submission.submit(force=True, include_world=False)
+    ui.scene.create_game_object("New projectile")
+    first.transform.local_position = Vector3(1, 2, 3)
+    assert publish(2) != original
+    assert ui.extracted == []
+    second.text = "updated"
+    changed = publish(3)
+    assert ui.extracted == [second]
+    ui.submission._presentation_packets.clear()
+    assert publish(3) == changed
+
+
+@pytest.mark.parametrize("ui", [True], indirect=True, ids=["world"])
+def test_world_packet_drops_a_retired_external_occluder(ui):
+    label = ui.add()
+    other = ui.scene.create_game_object("External occluder")
+    original = ui.frame()[1]
+    label.world_ignored_occluder = other
+    with_occluder = ui.frame()[1]
+    assert any(options.get("ignored_occluder_id") == other.id for _, _, options in with_occluder)
+    ui.scene.destroy_game_object(other)
+    ui.scene.process_pending_destroys()
+    assert ui.matches_fresh() == original
+
+
 def test_retained_submission_tracks_hierarchy_viewport_and_visibility_edits(ui):
     from infernux.components import serialized_field
     from infernux.lib import Vector3
@@ -1047,10 +1128,13 @@ def test_custom_renderer_can_retain_commands_until_explicit_edit(ui):
     button = ui.add(UIButton)
     world = int(ui.scene._runtime_world_id)
     calls = []
+    resize = False
 
     def draw(element, renderer, **kwargs):
         calls.append(element)
-        renderer.add_text(kwargs["ui_list"], 0, 0, 20, 20, str(len(calls)))
+        renderer.add_text(kwargs["ui_list"], 0, 0, kwargs["sw"], 20, str(len(calls)))
+        if resize:
+            element.width += 20
 
     def submit(frame):
         ui.renderer.commands.clear()
@@ -1065,12 +1149,19 @@ def test_custom_renderer_can_retain_commands_until_explicit_edit(ui):
         assert submit(2) == first
         assert calls == [button]
         mark_runtime_ui_dirty(button)
-        assert submit(3) != first
+        resize = True
+        edited = submit(3)
+        assert edited != first
         assert calls == [button, button]
+        # An edit during a retained draw must reach the following source.
+        resize = False
+        settled = submit(4)
+        assert settled[0][1][3] > edited[0][1][3]
+        assert submit(5) == settled
         dispatch.register_ui_renderer("UIButton", "runtime", draw)
-        submit(4)
-        submit(5)
-        assert calls == [button] * 4
+        submit(6)
+        submit(7)
+        assert calls == [button] * 5
     finally:
         dispatch.register_ui_renderer("UIButton", "runtime", original)
 
@@ -1640,6 +1731,33 @@ def test_flow_and_native_rect_edits_keep_other_canvas_packets(ui, monkeypatch):
     # layout preparation, then move both centered siblings by half the delta.
     width = flow.width
     check_edit(lambda: flow.rect_transform.set_size_with_current_anchors(0, width + 120.0), 60.0, 60.0)
+
+
+@pytest.mark.parametrize("ui", [False], indirect=True, ids=["screen"])
+def test_screen_packet_resolves_geometry_and_clip_once_per_draw(ui, monkeypatch):
+    from infernux.ui import UIFrame, UIImage
+    from infernux.ui.inx_ui_screen_component import InxUIScreenComponent
+
+    parent = ui.add(UIFrame)
+    parent.clip_content = True
+    image = ui.add(UIImage, parent.game_object)
+    ui.frame()
+    reads = []
+
+    def count(method):
+        def resolve(element, *args):
+            if element is image:
+                reads.append(method.__name__)
+            return method(element, *args)
+        return resolve
+
+    for name in ("_resolved_rect_geometry", "get_effective_clip_rect"):
+        monkeypatch.setattr(InxUIScreenComponent, name, count(getattr(InxUIScreenComponent, name)))
+    image.color = [1, 0, 0, 1]
+    rebuilt, commands = ui.frame()
+    assert rebuilt and ui.extracted == [image]
+    assert reads == ["_resolved_rect_geometry", "get_effective_clip_rect"]
+    _assert_current_commands_match_fresh(ui, commands)
 
 
 @pytest.mark.parametrize('ui', [False], indirect=True, ids=['screen'])

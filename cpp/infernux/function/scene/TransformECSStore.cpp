@@ -101,12 +101,17 @@ void TransformECSStore::UnlinkFromParentSlot(uint32_t childSlot) noexcept
         return;
     const uint32_t prevSib = m_prevSiblingIndex[childSlot];
     const uint32_t nextSib = m_nextSiblingIndex[childSlot];
-    if (prevSib != UINT32_MAX && prevSib < m_nextSiblingIndex.size())
+    // The head's back link holds the tail. Forward traversal remains
+    // null-terminated, including for a single child pointing back to itself.
+    auto &head = m_firstChildIndex[parentSlot];
+    if (head == childSlot)
+        head = nextSib;
+    else
         m_nextSiblingIndex[prevSib] = nextSib;
-    else if (parentSlot < m_firstChildIndex.size() && m_firstChildIndex[parentSlot] == childSlot)
-        m_firstChildIndex[parentSlot] = nextSib;
-    if (nextSib != UINT32_MAX && nextSib < m_prevSiblingIndex.size())
+    if (nextSib != UINT32_MAX)
         m_prevSiblingIndex[nextSib] = prevSib;
+    else if (head != UINT32_MAX)
+        m_prevSiblingIndex[head] = prevSib;
     m_parentIndex[childSlot] = UINT32_MAX;
     m_prevSiblingIndex[childSlot] = UINT32_MAX;
     m_nextSiblingIndex[childSlot] = UINT32_MAX;
@@ -167,16 +172,15 @@ void TransformECSStore::SetParentLink(Handle child, Handle newParent)
     UnlinkFromParentSlot(childSlot);
     if (newParentSlot != UINT32_MAX) {
         m_parentIndex[childSlot] = newParentSlot;
-        const uint32_t head = m_firstChildIndex[newParentSlot];
+        auto &head = m_firstChildIndex[newParentSlot];
         if (head == UINT32_MAX) {
-            m_firstChildIndex[newParentSlot] = childSlot;
+            head = childSlot;
         } else {
-            uint32_t tail = head;
-            while (m_nextSiblingIndex[tail] != UINT32_MAX)
-                tail = m_nextSiblingIndex[tail];
+            const uint32_t tail = m_prevSiblingIndex[head];
             m_nextSiblingIndex[tail] = childSlot;
             m_prevSiblingIndex[childSlot] = tail;
         }
+        m_prevSiblingIndex[head] = childSlot;
     }
     RefreshSubtreeDepths(childSlot);
     ++m_structuralVersion;

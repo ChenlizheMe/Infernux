@@ -303,7 +303,17 @@ class PhysicsECSStore
     InxContiguousPool<ColliderECSData> m_colliderPool;
     PhysicsActorPool m_actorPool;
     InxContiguousPool<RigidbodyECSData> m_rigidbodyPool;
-    std::unordered_map<GameObject *, ActorHandle> m_actorByOwner;
+    // Negative lookups dominate transform walks. Keep the key and the complete
+    // generational handle together, independent of Transform store migration.
+    struct ActorOwner
+    {
+        GameObject *owner = nullptr;
+        ActorHandle handle;
+    };
+    std::vector<ActorOwner> m_actorOwners;
+    [[nodiscard]] size_t ActorOwnerSlot(const GameObject *owner) const noexcept;
+    void ReserveActorOwner();
+    void EraseActorOwner(GameObject *owner) noexcept;
 
     struct DomainAuthorQueues
     {

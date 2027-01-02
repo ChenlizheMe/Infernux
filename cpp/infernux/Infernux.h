@@ -239,6 +239,10 @@ class Infernux
     /// @return Ordered candidate GameObject IDs (nearest first), deduplicated.
     std::vector<uint64_t> PickSceneObjectIds(float screenX, float screenY, float viewportWidth, float viewportHeight);
 
+    /// Select object centers in a rectangle expressed in displayed Scene-view pixels.
+    std::vector<uint64_t> PickSceneObjectsInRect(float x0, float y0, float x1, float y1, float viewportWidth,
+                                                 float viewportHeight, const std::vector<uint64_t> &worldUiIds);
+
     /// @brief Return the icon owners whose rendered Scene-view quads contain
     /// the cursor, nearest first. This lets asynchronous GPU mesh picking
     /// preserve an intentional click on a component icon owned by a mesh.

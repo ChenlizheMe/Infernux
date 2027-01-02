@@ -18,7 +18,6 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -30,10 +29,16 @@ using lighting::ShadowPassParameters;
 bool InxVkCoreModular::PrepareShadowCasterPipelines(const std::vector<DrawCall> &draws, int queueMin, int queueMax,
                                                     VkFormat depthFormat)
 {
+    PreparedMeshMaterials prepared;
+    return PrepareShadowCasterPipelines(draws, queueMin, queueMax, depthFormat, prepared, 1);
+}
+
+bool InxVkCoreModular::PrepareShadowCasterPipelines(const std::vector<DrawCall> &draws, int queueMin, int queueMax,
+                                                    VkFormat depthFormat, PreparedMeshMaterials &prepared, size_t visit)
+{
     if (depthFormat == VK_FORMAT_UNDEFINED)
         return true;
 
-    std::unordered_set<uintptr_t> materials;
     uintptr_t lastCheckedMaterialKey = 0;
     bool ready = true;
     for (size_t i = 0; i < draws.size(); ++i) {
@@ -47,10 +52,13 @@ bool InxVkCoreModular::PrepareShadowCasterPipelines(const std::vector<DrawCall> 
         if (!material || materialKey == lastCheckedMaterialKey)
             continue;
         lastCheckedMaterialKey = materialKey;
-        if (material->GetRenderQueue() < queueMin || material->GetRenderQueue() > queueMax ||
-            !materials.insert(materialKey).second)
+        if (material->GetRenderQueue() < queueMin || material->GetRenderQueue() > queueMax)
             continue;
-        if (auto *forward = ResolveMeshMaterial(material)) {
+        auto &entry = prepared[material];
+        if (entry.visited[rigidGeometry] == visit)
+            continue;
+        entry.visited[rigidGeometry] = visit;
+        if (auto *forward = entry.Resolve(*this, material)) {
             const auto &renderState = material->GetRenderState();
             const bool needsCoverage = renderState.alphaClipEnabled || forward->programKey.authoredClip;
             const auto program = ResolveMaterialShadowProgram(*forward, needsCoverage, rigidGeometry);
@@ -893,9 +901,21 @@ void InxVkCoreModular::DrawShadowCasters(VkCommandBuffer cmdBuf, uint32_t width,
             const std::array descriptorSets = {batchShadowMaterialDescSet, cascadeDescSet, poseGlobals, bindlessSet};
             const uint32_t setCount = first.program->UsesBindlessTextureABI() ? 4u : 3u;
             if (layout != lastBoundLayout || setCount != lastBoundSetCount || descriptorSets != lastBoundSets) {
-                vkdebug::CmdBindDescriptorSetsTracked("VkCoreDraw.DrawShadowCasters.AllSets", cmdBuf,
-                                                      VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, setCount,
-                                                      descriptorSets.data(), 0, nullptr);
+                // The cascade and device table are constant for this view.
+                // A compatible material or pose switch only needs its changed set.
+                uint32_t firstSet = 0;
+                uint32_t count = setCount;
+                if (layout == lastBoundLayout && setCount == lastBoundSetCount) {
+                    if (descriptorSets[2] == lastBoundSets[2]) {
+                        count = 1;
+                    } else if (descriptorSets[0] == lastBoundSets[0]) {
+                        firstSet = 2;
+                        count = 1;
+                    }
+                }
+                vkdebug::CmdBindDescriptorSetsTracked("VkCoreDraw.DrawShadowCasters", cmdBuf,
+                                                      VK_PIPELINE_BIND_POINT_GRAPHICS, layout, firstSet, count,
+                                                      descriptorSets.data() + firstSet, 0, nullptr);
                 lastBoundLayout = layout;
                 lastBoundSetCount = setCount;
                 lastBoundSets = descriptorSets;

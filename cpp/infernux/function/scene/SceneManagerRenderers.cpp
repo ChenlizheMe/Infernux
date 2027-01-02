@@ -67,7 +67,7 @@ void SceneManager::ClearComponentRegistries(Scene *sceneBeingRebuilt)
     // pointers, so we must drop them before the owning GameObjects die during
     // a Scene::DeserializeDocument() commit (see the Scene Rebuild Contract).
     CurrentWorld().render.activeMeshRenderers.clear();
-    CurrentWorld().render.activeMeshRendererSet.clear();
+    CurrentWorld().render.activeMeshRendererSlots.clear();
     CurrentWorld().render.pendingSkinPoseHistoryCommits.clear();
     CurrentWorld().render.activeLights.clear();
     ++CurrentWorld().render.meshRendererVersion;
@@ -90,7 +90,7 @@ void SceneManager::ClearComponentRegistries(Scene *sceneBeingRebuilt)
 void SceneManager::ReserveRendererCapacity(size_t count)
 {
     CurrentWorld().render.activeMeshRenderers.reserve(CurrentWorld().render.activeMeshRenderers.size() + count);
-    CurrentWorld().render.activeMeshRendererSet.reserve(CurrentWorld().render.activeMeshRendererSet.size() + count);
+    CurrentWorld().render.activeMeshRendererSlots.reserve(CurrentWorld().render.activeMeshRendererSlots.size() + count);
 }
 
 void SceneManager::BeginRendererRegistryTransaction()
@@ -129,13 +129,13 @@ void SceneManager::RegisterMeshRenderer(MeshRenderer *renderer)
     const WorldExecutionScope ownerScope(ownerScene->GetRuntimeWorld());
     if (!renderer)
         return;
-    if (CurrentWorld().render.activeMeshRendererSet.insert(renderer).second) {
-        CurrentWorld().render.activeMeshRenderers.push_back(renderer);
+    auto &render = CurrentWorld().render;
+    if (render.activeMeshRendererSlots.try_emplace(renderer, render.activeMeshRenderers.size()).second) {
+        render.activeMeshRenderers.push_back(renderer);
         if (auto *skinned = dynamic_cast<SkinnedMeshRenderer *>(renderer))
             QueueSkinPoseHistoryCommit(skinned);
-        MarkRendererRegistryChanged(CurrentWorld().render.rendererRegistryTransactionDepth,
-                                    CurrentWorld().render.rendererRegistryTransactionDirty,
-                                    CurrentWorld().render.meshRendererVersion);
+        MarkRendererRegistryChanged(render.rendererRegistryTransactionDepth, render.rendererRegistryTransactionDirty,
+                                    render.meshRendererVersion);
     }
 }
 
@@ -145,20 +145,23 @@ void SceneManager::UnregisterMeshRenderer(MeshRenderer *renderer)
     if (!ownerScene || !ownerScene->GetRuntimeWorld())
         return;
     const WorldExecutionScope ownerScope(ownerScene->GetRuntimeWorld());
-    CurrentWorld().render.pendingSkinPoseHistoryCommits.erase(renderer);
-    if (!CurrentWorld().render.activeMeshRendererSet.erase(renderer))
+    auto &render = CurrentWorld().render;
+    render.pendingSkinPoseHistoryCommits.erase(renderer);
+    auto &slots = render.activeMeshRendererSlots;
+    const auto found = slots.find(renderer);
+    if (found == slots.end())
         return;
-    MarkRendererRegistryChanged(CurrentWorld().render.rendererRegistryTransactionDepth,
-                                CurrentWorld().render.rendererRegistryTransactionDirty,
-                                CurrentWorld().render.meshRendererVersion);
-    // Swap-and-pop for O(1) removal from vector
-    for (size_t i = 0; i < CurrentWorld().render.activeMeshRenderers.size(); ++i) {
-        if (CurrentWorld().render.activeMeshRenderers[i] == renderer) {
-            CurrentWorld().render.activeMeshRenderers[i] = CurrentWorld().render.activeMeshRenderers.back();
-            CurrentWorld().render.activeMeshRenderers.pop_back();
-            return;
-        }
+    auto &active = render.activeMeshRenderers;
+    const auto index = found->second;
+    if (index != active.size() - 1) {
+        auto *last = active.back();
+        slots.at(last) = index;
+        active[index] = last;
     }
+    active.pop_back();
+    slots.erase(found);
+    MarkRendererRegistryChanged(render.rendererRegistryTransactionDepth, render.rendererRegistryTransactionDirty,
+                                render.meshRendererVersion);
 }
 
 void SceneManager::NotifyMeshRendererChanged(MeshRenderer *renderer)
@@ -169,7 +172,7 @@ void SceneManager::NotifyMeshRendererChanged(MeshRenderer *renderer)
     const WorldExecutionScope ownerScope(ownerScene->GetRuntimeWorld());
     if (!renderer)
         return;
-    if (CurrentWorld().render.activeMeshRendererSet.find(renderer) != CurrentWorld().render.activeMeshRendererSet.end())
+    if (CurrentWorld().render.activeMeshRendererSlots.count(renderer) != 0)
         MarkRendererRegistryChanged(CurrentWorld().render.rendererRegistryTransactionDepth,
                                     CurrentWorld().render.rendererRegistryTransactionDirty,
                                     CurrentWorld().render.meshRendererVersion);
@@ -181,8 +184,7 @@ void SceneManager::NotifyMeshRendererContentChanged(MeshRenderer *renderer)
     if (!ownerScene || !ownerScene->GetRuntimeWorld())
         return;
     const WorldExecutionScope ownerScope(ownerScene->GetRuntimeWorld());
-    if (!renderer ||
-        CurrentWorld().render.activeMeshRendererSet.find(renderer) == CurrentWorld().render.activeMeshRendererSet.end())
+    if (!renderer || CurrentWorld().render.activeMeshRendererSlots.count(renderer) == 0)
         return;
     RequestPausedAuthorPresentation();
     ++CurrentWorld().render.renderContentRevision;
@@ -199,8 +201,7 @@ void SceneManager::NotifyMeshRendererParameterChanged(MeshRenderer *renderer)
     if (!ownerScene || !ownerScene->GetRuntimeWorld())
         return;
     const WorldExecutionScope ownerScope(ownerScene->GetRuntimeWorld());
-    if (!renderer ||
-        CurrentWorld().render.activeMeshRendererSet.find(renderer) == CurrentWorld().render.activeMeshRendererSet.end())
+    if (!renderer || CurrentWorld().render.activeMeshRendererSlots.count(renderer) == 0)
         return;
     RequestPausedAuthorPresentation();
     ++CurrentWorld().render.renderContentRevision;
@@ -214,8 +215,7 @@ void SceneManager::QueueSkinPoseHistoryCommit(SkinnedMeshRenderer *renderer)
     if (!ownerScene || !ownerScene->GetRuntimeWorld())
         return;
     const WorldExecutionScope ownerScope(ownerScene->GetRuntimeWorld());
-    if (renderer &&
-        CurrentWorld().render.activeMeshRendererSet.find(renderer) != CurrentWorld().render.activeMeshRendererSet.end())
+    if (renderer && CurrentWorld().render.activeMeshRendererSlots.count(renderer) != 0)
         CurrentWorld().render.pendingSkinPoseHistoryCommits.emplace(renderer, renderer);
 }
 
@@ -383,8 +383,7 @@ void SceneManager::NotifyMeshRendererGeometryChanged(MeshRenderer *renderer)
     if (!ownerScene || !ownerScene->GetRuntimeWorld())
         return;
     const WorldExecutionScope ownerScope(ownerScene->GetRuntimeWorld());
-    if (!renderer ||
-        CurrentWorld().render.activeMeshRendererSet.find(renderer) == CurrentWorld().render.activeMeshRendererSet.end())
+    if (!renderer || CurrentWorld().render.activeMeshRendererSlots.count(renderer) == 0)
         return;
     RequestPausedAuthorPresentation();
     ++CurrentWorld().render.renderContentRevision;
