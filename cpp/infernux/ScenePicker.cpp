@@ -147,8 +147,8 @@ static bool RefineMeshHit(const MeshRenderer &renderer, const glm::vec3 &origin,
                 continue;
             glm::vec2 barycentric;
             float t;
-            if (glm::intersectRayTriangle(localOrigin, localDirection, vertices[a].pos, vertices[b].pos, vertices[c].pos,
-                                          barycentric, t) &&
+            if (glm::intersectRayTriangle(localOrigin, localDirection, vertices[a].pos, vertices[b].pos,
+                                          vertices[c].pos, barycentric, t) &&
                 t >= 0.0f && t < closest)
                 closest = t;
         }
