@@ -175,6 +175,26 @@ def _marquee(native):
     yield from gesture((0.77, 0.69), (0.91, 0.84), {first, second, third}, modifier=225)
     yield from gesture((0.08, 0.12), (0.18, 0.25), set())
 
+    # D occludes C. A and B have no geometry, and their gizmos appear
+    # directly under the cursor once selected.
+    root = scene.create_game_object("A")
+    group = scene.create_game_object("B")
+    back = scene.find_by_id(cube("C", 0.65, depth=7))
+    front = scene.find_by_id(cube("D", 0.65, depth=5))
+    root.transform.position = group.transform.position = front.transform.position
+    group.set_parent(root)
+    back.set_parent(root)
+    front.set_parent(group)
+    yield from range(6)
+    for node in (root, group, back, front, root):
+        yield from gesture((0.65, 0.7), None, {node.id})
+    start = root.transform.position
+    yield from gesture((0.65, 0.7), (0.69, 0.74), {root.id})
+    assert (root.transform.position - start).magnitude > .001
+    undo.undo()
+    assert (root.transform.position - start).magnitude < .001
+    assert selection.primary_scene_object_id() == root.id
+
 
 def _run(project, scenario):
     from infernux import resources

@@ -56,6 +56,48 @@ def viewport(engine, scene):
         UndoManager._instance = previous_undo
 
 
+def test_point_pick_cycles_hit_branches_breadth_first(viewport):
+    panel, core, _, scene = viewport
+    a, b, c, d, off_ray = [scene.create_game_object(name) for name in "ABCDE"]
+    b.set_parent(a)
+    off_ray.set_parent(a)
+    c.set_parent(a)
+    d.set_parent(b)
+    c.add_component("MeshRenderer")
+    d.add_component("MeshRenderer")
+
+    # Only C and D have geometry. Even when both ray and pixel hit D first,
+    # the siblings follow the hierarchy, and the empty grouping nodes count.
+    host = panel._engine
+    host.pick_scene_icon_object_ids = lambda *_: ()
+    host.pick_scene_object_ids = lambda *_: [d.id, c.id]
+    host.screen_to_world_ray = lambda *_: None
+    host.request_scene_object_pick = lambda *_: 1
+    host.query_scene_object_pick = lambda _: {"status": "completed", "object_id": d.id}
+    vp = SimpleNamespace(width=800, height=600)
+    picked = []
+    panel.set_on_object_picked(lambda oid, additive: picked.append((oid, additive)))
+    for expected in (a, b, c, d, a):
+        panel._select_scene_point(vp, (40, 30), False)
+        assert not picked
+        panel._poll_scene_object_pick()
+        assert picked == [(expected.id, False)]
+        picked.clear()
+
+    panel._select_scene_point(vp, (100, 30), True)
+    assert picked.pop() == (a.id, True)
+    panel._select_scene_point(vp, (100, 30), False)
+    core.selection.select_scene_object(off_ray.id, owner_id="scene_view", record_history=False)
+    panel._poll_scene_object_pick()
+    assert not picked
+
+    # An empty pixel through an oversized mesh bound must also miss its parent.
+    host.query_scene_object_pick = lambda _: {"status": "completed", "object_id": 0}
+    panel._select_scene_point(vp, (100, 30), False)
+    panel._poll_scene_object_pick()
+    assert picked == [(0, False)]
+
+
 def _begin_scale(viewport, scale, space, handle):
     panel, core, _, scene = viewport
     owner = scene.create_game_object("Scaled Object")

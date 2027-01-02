@@ -171,11 +171,7 @@ class SceneViewPanel(
         self._gizmo_tool_mode = TOOL_TRANSLATE  # current tool mode (Python tracking)
         self._coord_space = 0  # 0=Global, 1=Local
 
-        # Scene picking cycle state (Unity-style repeated click cycling)
-        self._pick_cycle_candidates = []
-        self._pick_cycle_index = -1
-        self._pick_cycle_last_mouse = (-1.0, -1.0)
-        self._pick_cycle_last_viewport = (0, 0)
+        self._pick_cycle = None
         self._pending_scene_pick = None
 
         self._selection_gesture = None
@@ -295,6 +291,7 @@ class SceneViewPanel(
     def on_disable(self):
         """Panel closed — shrink render target to save GPU memory."""
         self._cancel_scene_selection()
+        self._pick_cycle = None
         self._world_view.reset_scene_render_sample()
         self._interrupt_gizmo_drag(commit=True)
         self._cancel_custom_handle_capture()
@@ -487,6 +484,8 @@ class SceneViewPanel(
             if mode is PlayModeState.EDIT and not overlay_hovered and not (scene_files and scene_files.is_loading):
                 self._handle_prefab_drop(ctx, vp, scene_files)
 
+            if ctx.is_mouse_button_clicked(0):
+                self._cancel_scene_selection()
             gizmo_consumed = self._process_gizmo_and_camera(
                 ctx, vp, is_scene_hovered, overlay_hovered)
 
