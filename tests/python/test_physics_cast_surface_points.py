@@ -9,6 +9,26 @@ from infernux.lib import Physics as NativePhysics
 from infernux.physics import Physics
 
 
+def test_resting_box_sweep_ignores_floor_with_residual_tilt(scene):
+    # An almost level box can leave the cast's contact points far apart on the
+    # floor plane, even though the vertical separation is effectively zero.
+    floor = scene.create_game_object("Offset floor")
+    floor.transform.position = Vector3(14.1311264, -.5, -29.817442)
+    ground = floor.add_component("BoxCollider")
+    ground.size = Vector3(18, 1, 10)
+    owner = scene.create_game_object("Settled box")
+    box = owner.add_component("BoxCollider")
+    origin = Vector3(17.5600414, .5, -25.3385582)
+    tilt = quatf(-4.6091043e-7, 0, -3.0919233e-7, 1)
+    NativePhysics.sync_transforms()
+
+    for motion in (Vector3(0, 0, -.05), Vector3(.02, 0, -.04), Vector3(0, .02, -.04)):
+        assert NativePhysics.sweep_box(box, origin, tilt, motion) is None
+    hit = NativePhysics.sweep_box(box, origin, tilt, Vector3(.01, -.01, -.04))
+    assert hit.collider.component_id == ground.component_id
+    assert hit.normal.y == pytest.approx(1, abs=1e-4)
+
+
 def test_sweep_box_slides_on_floor_and_reaches_first_blocking_surface(scene):
     floor = scene.create_game_object("Floor")
     floor.transform.position = Vector3(0, -.5, 0)
